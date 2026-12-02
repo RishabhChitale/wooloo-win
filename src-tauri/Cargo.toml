@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "wooloo for Windows: Herdr client"
 
+[lib]
+name = "wooloo"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

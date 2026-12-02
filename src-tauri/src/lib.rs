@@ -323,6 +323,7 @@ fn install_panic_hook() {
     }));
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_hook();
     tauri::Builder::default()
