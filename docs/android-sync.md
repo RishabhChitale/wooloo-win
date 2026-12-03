@@ -411,25 +411,47 @@ client-side; nothing upstream hands them over pre-chunked.
 
 ### Attachments (photo/file as part of a message)
 
-**Decided (2026-12-02): "save as file" half** — a second, independent
-SFTP/SCP-style put over `EmbeddedSshTransport`'s already-authenticated,
-host-key-pinned connection, outside the `wooloo-peer api/client` exec
-channel entirely, dropping the file into the Space's working folder.
-Chosen over hunting for a possible Herdr `Api` JSON-RPC file-put method:
-reusing our own already-built secure channel is simpler and doesn't add a
-dependency on unknown Herdr-core behavior. (If a later pawn happens to
-find Herdr's own mechanism trivially, no harm taking that path instead —
-just not worth spending real time searching for it.)
+**Researched (2026-12-02), evidence-based, offline schema dumps, no live
+server probing:** neither Herdr protocol carries an image as structured
+multimodal input to an agent. `herdr api schema --json` (Herdr TUI,
+`Channel::Api`, ~120 methods) has zero hits for image/attach/media/
+mime/base64/png/jpeg anywhere in its ~272 KB schema; every input method
+(`pane.send_input`, `pane.send_text`, `agent.prompt`) takes text and keys
+only. `hc schema` (herdr-core, the backend under herdr-app, 35 methods) has
+one relevant method, **`terminal.put`**: write base64 bytes (≤8 MB raw) to
+a file beside a live terminal, "for its program to read (a pasted
+image)" — removed with the terminal, name kept. It **types nothing**; the
+caller still has to paste the resulting path into a message. Herdr's own
+intended flow for an image is exactly this: `terminal.put` for the file,
+then a text message naming the path, with the agent CLI (Claude Code,
+Codex, …) opening it itself — multimodal-in-practice depends on the agent,
+not on anything Herdr guarantees.
 
-**Open, genuinely unresolved, research in progress: "send as image
-context to the agent" half** (true multimodal attach, not just a file on
-disk). Whether Herdr-core's `Api` protocol has *any* multimodal/image-input
-primitive at all — not just what wooloo-win's existing code happens to
-call, the actual protocol surface — is unknown and being checked. If it
-turns out there's no way to get an image to the agent as real multimodal
-input through Herdr's existing protocol, that's a real v1 limitation to
-tell the user directly ("file-save works, true image-to-agent doesn't
-yet"), not something to work around with a hack.
+**Revises the "save as file" decision above: no new SFTP/SCP transport
+needed.** `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
+already has `wooloo.drop` (~lines 110–136): saves an uploaded file (≤25 MB)
+under `~/.wooloo-drops` and returns the path — the exact same pattern as
+`terminal.put`, already built, already reachable from wooloo-win's
+existing protocol path. The shim doesn't currently expose `terminal.put`
+itself (it only forwards `ping`, `session.snapshot`, `pane.get/read`,
+`pane.send_input/text/keys`, `agent.prompt/wait`,
+`workspace.create/rename/close`, `workspace/tab/pane/agent.list`, raising
+`unknown_method` for anything else) — exposing it, or continuing to use
+`wooloo.drop`, are both simpler than the SFTP-over-EmbeddedSshTransport
+path floated above. **Open for the commander/user: which of the two
+(`wooloo.drop` vs. exposing `terminal.put`) to use, and whether the
+SFTP-over-SSH idea should be dropped entirely now that this is found.**
+
+**"Send as image context to the agent" half: answered, not a Herdr
+feature.** No true multimodal primitive exists in either protocol. The
+practical v1 answer: save the file (via whichever of the two mechanisms
+above), then send a text message containing the path — for Claude agents
+specifically this gets close to real multimodal in practice, since Claude
+Code reads image files from a path given in its prompt, but that is agent
+behavior, not something Herdr's protocol provides or guarantees. Tell the
+user plainly: "file-save works; true image-to-agent isn't a Herdr protocol
+feature, but naming the path in a message gets Claude agents most of the
+way there in practice."
 
 ### Scope implication
 
