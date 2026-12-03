@@ -7,6 +7,10 @@
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; margin: 0; background: var(--bg); color: var(--text); overflow: hidden; }
 #app { display: flex; }
+/* Safe areas (Android edge-to-edge: MainActivity calls enableEdgeToEdge, so the webview draws under the status bar,
+   the hole-punch camera cutout and the gesture bar). env() needs viewport-fit=cover in index.html; on desktop every
+   inset is 0, so this padding is 0. */
+#app { padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 #rail { width: 250px; flex: none; background: var(--panel); display: flex; flex-direction: column; border-right: 1px solid var(--sel); overflow-y: auto; }
 .rail-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; font-size: 11px; letter-spacing: .08em; color: var(--over); }
 button { background: transparent; border: 0; color: var(--sub); cursor: pointer; border-radius: 4px; padding: 2px 6px; font: inherit; }
@@ -33,6 +37,15 @@ button:hover { background: var(--sel); color: var(--text); }
 .pane canvas { display: block; }
 #placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--over); }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--surface1); border-radius: 8px; padding: 18px; min-width: 340px; }
+/* Keep modal dialogs inside the safe area. With all insets 0 (desktop) these equal the UA defaults
+   (inset 0, max-width/height calc(100% - 6px - 2em)); min-width never exceeds a phone's width. */
+dialog { min-width: min(340px, calc(100vw - 2em - 6px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); }
+dialog:modal {
+  top: env(safe-area-inset-top, 0px); bottom: env(safe-area-inset-bottom, 0px);
+  left: env(safe-area-inset-left, 0px); right: env(safe-area-inset-right, 0px);
+  max-height: calc(100% - 6px - 2em - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-width: calc(100% - 6px - 2em - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+}
 dialog::backdrop { background: rgba(0,0,0,.5); }
 dialog label { display: block; font-size: 12px; color: var(--sub); margin: 10px 0 4px; }
 dialog input { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--surface1); border-radius: 4px; padding: 6px 8px; font: inherit; }
@@ -67,5 +80,22 @@ dialog .primary { background: var(--accent); color: #11111B; }
 .conn-step.ok { color: var(--green); } .conn-step.fail { color: var(--red); } .conn-step.skip { color: var(--sub); } .conn-step.warn { color: var(--yellow, #d9a400); }
 .conn-hint { color: var(--sub); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
 
-#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 70vw; padding: 10px 14px; background: #313244; color: #cdd6f4; border: 1px solid #585b70; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 50; }
+#toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); max-width: 70vw; padding: 10px 14px; background: #313244; color: #cdd6f4; border: 1px solid #585b70; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 50; }
 #toast.show { opacity: 1; }
+
+/* Touch screens have no hover: show the machine row's buttons (pair, test, reconnect, remove) all the time. */
+@media (hover: none) {
+  .machine-row .acts { display: flex; }
+}
+/* Phone portrait (touch + narrow): the 250px rail and 280px notes side panels leave the terminal no width, so stack
+   them instead. Scoped to hover:none so a narrow desktop window keeps the side-by-side layout. */
+@media (max-width: 600px) and (hover: none) {
+  #app { flex-direction: column; }
+  #rail { width: auto; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--sel); }
+  #main { min-height: 0; }
+  #tabs { overflow-x: auto; flex: none; }
+  .tab, #notes-btn { white-space: nowrap; flex: none; }
+  #work { flex-direction: column; }
+  #notes { width: auto; height: 40%; border-left: 0; border-top: 1px solid var(--sel); }
+  #notes[hidden] { display: none; } /* "#notes { display: flex }" otherwise beats the hidden attribute */
+}
