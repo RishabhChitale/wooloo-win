@@ -366,6 +366,7 @@ pub fn run() {
             list_machines, add_machine, remove_machine, set_machine_session, reconnect_machine, open_space, select_tab,
             focus_pane, send_key, send_paste, resize_viewport, scroll, start_local_herdr,
             pair::pair_defaults, pair::pair_local_info, pair::pair_review, pair::pair_accept,
+            pair::pair_local_client_info, pair::list_paired_clients, pair::remove_paired_client, pair::forget_paired_client,
             sync::set_space_meta, sync::get_meta, sync::sync_now, sync::sync_status,
             diag::test_connection
         ])

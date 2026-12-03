@@ -698,6 +698,215 @@ pub fn fingerprint(key: &str) -> Result<String> {
     Ok(format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&raw))))
 }
 
+// ---- Review-time collision checks (both halves) -------------------------------------------------------------
+
+/// Outcome of one collision check shown at review. `Unavailable` is NOT "no conflict": the check could not
+/// see the existing state (typically administrators_authorized_keys, readable only when elevated), so the UI
+/// must say it could not check rather than imply the pairing is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    /// Checked: nothing under this peer id would be replaced (first pairing, or a re-pair with the same key).
+    Clear,
+    /// Checked: accepting replaces an existing pairing under this peer id that uses a different key.
+    Conflict,
+    /// Could not check (the existing state could not be read). Accepting may replace an existing pairing.
+    Unavailable,
+    /// This half does not run for this code on this device (e.g. no client half for a client-only code).
+    NotApplicable,
+}
+
+/// One review-time collision check, serialized as part of `pair_review`'s `Review`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConflictCheck {
+    pub status: CheckStatus,
+    /// Dialog text: set for `Conflict` and `Unavailable`, None otherwise.
+    pub message: Option<String>,
+    /// `SHA256:...` of each key accepting would replace (`Conflict` only; `(unreadable ...)` if unparseable).
+    pub existing_fingerprints: Vec<String>,
+    /// `Unavailable` because reading needs administrator rights (run wooloo elevated to check).
+    pub needs_elevation: bool,
+}
+
+impl ConflictCheck {
+    pub fn clear() -> Self {
+        ConflictCheck { status: CheckStatus::Clear, message: None, existing_fingerprints: Vec::new(), needs_elevation: false }
+    }
+
+    pub fn not_applicable() -> Self {
+        ConflictCheck { status: CheckStatus::NotApplicable, ..Self::clear() }
+    }
+
+    pub fn unavailable(message: String, needs_elevation: bool) -> Self {
+        ConflictCheck { status: CheckStatus::Unavailable, message: Some(message), existing_fingerprints: Vec::new(), needs_elevation }
+    }
+
+    /// True only when the check ran and found nothing to replace, or did not apply. Unavailable is not safe.
+    pub fn is_safe(&self) -> bool {
+        matches!(self.status, CheckStatus::Clear | CheckStatus::NotApplicable)
+    }
+}
+
+/// `Unavailable` for a failed read of `path`. PermissionDenied (administrators_authorized_keys when not elevated)
+/// says elevation is needed.
+fn read_failed(what: &str, path: &str, peer: &str, e: &std::io::Error) -> ConflictCheck {
+    let elev = e.kind() == std::io::ErrorKind::PermissionDenied;
+    let how = if elev { " Run wooloo as administrator to check first." } else { "" };
+    ConflictCheck::unavailable(
+        format!(
+            "Couldn't check whether {what} with id '{peer}': cannot read {path} ({e}{}). Accepting replaces any \
+             existing pairing with this id.{how}",
+            if elev { "; reading it needs administrator rights" } else { "" }
+        ),
+        elev,
+    )
+}
+
+/// Server-half check (this PC authorizes the incoming key): `read` is the result of reading the authorized_keys
+/// file `pair_accept` would write, at `path`. NotFound = nothing paired yet = Clear. Any other read error is
+/// Unavailable, never Clear. Otherwise `peer_id_conflict`.
+pub fn server_conflict_check(read: std::io::Result<String>, path: &str, peer: &str, public_key: &str) -> ConflictCheck {
+    let text = match read {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ConflictCheck::clear(),
+        Err(e) => return read_failed("this PC already has a paired device", path, peer, &e),
+    };
+    match peer_id_conflict(&text, peer, public_key) {
+        None => ConflictCheck::clear(),
+        Some(c) => ConflictCheck {
+            status: CheckStatus::Conflict,
+            message: Some(c.message()),
+            existing_fingerprints: c.existing_fingerprints,
+            needs_elevation: false,
+        },
+    }
+}
+
+/// Accepting a full code whose peer id already has a pinned host key that differs from the incoming one
+/// replaces that pin (`<id>.known_hosts` + `<id>.conf` + the machine row on desktop, `peers/<id>.json` on
+/// Android): two computers with the same label would silently swap, and this device would trust the new one.
+fn host_conflict(peer: &str, existing_fingerprints: Vec<String>) -> ConflictCheck {
+    ConflictCheck {
+        status: CheckStatus::Conflict,
+        message: Some(format!(
+            "This device already has a paired computer with id '{peer}' pinned to a different host key ({}). \
+             Accepting this code replaces that pairing: this device stops trusting the computer paired before and \
+             connects to the new one under the same name. If these are two different computers, cancel and give one \
+             of them a different name. Continue?",
+            existing_fingerprints.join(", ")
+        )),
+        existing_fingerprints,
+        needs_elevation: false,
+    }
+}
+
+/// Client-half check on desktop: `read` is the result of reading `~/.ssh/wooloo_peers/<peer>.known_hosts` at
+/// `path`; `host_key` is the incoming code's host key. NotFound = Clear. Every key line in the file that differs
+/// from the incoming key is a conflict; a line whose key can't be parsed counts too (accepting overwrites it).
+pub fn client_conflict_check(read: std::io::Result<String>, path: &str, peer: &str, host_key: &str) -> ConflictCheck {
+    let text = match read {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ConflictCheck::clear(),
+        Err(e) => return read_failed("this device already has a paired computer", path, peer, &e),
+    };
+    let incoming = key_of(host_key).unwrap_or_else(|_| host_key.trim().to_string());
+    let mut keys: Vec<String> = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        // `<host> <type> <blob>`
+        let mut it = l.split_whitespace().skip(1);
+        let k = match (it.next(), it.next()) {
+            (Some(t), Some(b)) => format!("{t} {b}"),
+            _ => "(unreadable key)".to_string(),
+        };
+        if k != incoming && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        return ConflictCheck::clear();
+    }
+    let fps = keys.iter().map(|k| fingerprint(k).unwrap_or_else(|_| "(unreadable key)".into())).collect();
+    host_conflict(peer, fps)
+}
+
+/// Client-half check against a credential-store record (Android): `existing` is None when no record exists for
+/// `peer`, Some(Ok(host_key)) for a readable record, Some(Err(why)) for a record that exists but can't be read
+/// (it still counts: accepting overwrites it).
+pub fn stored_host_conflict_check(existing: Option<std::result::Result<String, String>>, peer: &str, host_key: &str) -> ConflictCheck {
+    let incoming = key_of(host_key).unwrap_or_else(|_| host_key.trim().to_string());
+    match existing {
+        None => ConflictCheck::clear(),
+        Some(Ok(k)) => {
+            let k = key_of(&k).unwrap_or_else(|_| k.trim().to_string());
+            if k == incoming {
+                ConflictCheck::clear()
+            } else {
+                let fp = fingerprint(&k).unwrap_or_else(|_| "(unreadable key)".into());
+                host_conflict(peer, vec![fp])
+            }
+        }
+        Some(Err(why)) => host_conflict(peer, vec![format!("(unreadable record: {why})")]),
+    }
+}
+
+// ---- Paired-client revoke (server half) ---------------------------------------------------------------------
+
+/// Every wooloo dispatcher entry in an authorized_keys text: (peer id, `type blob` key or `(unreadable key)`),
+/// in file order.
+pub fn dispatcher_entries(authorized_keys: &str) -> Vec<(String, String)> {
+    authorized_keys
+        .lines()
+        .filter_map(|l| {
+            let p = dispatcher_peer(l)?;
+            Some((p.to_string(), key_after_options(l).unwrap_or_else(|| "(unreadable key)".to_string())))
+        })
+        .collect()
+}
+
+/// Drops every wooloo dispatcher line for `peer` (whole-id match, both quoting forms: `dispatcher_peer`).
+/// Returns the new text and how many lines were dropped; the text is unchanged when none were.
+pub fn remove_peer_lines(existing: &str, peer: &str) -> (String, usize) {
+    let mut n = 0;
+    let kept: Vec<&str> = existing
+        .lines()
+        .filter(|l| {
+            let hit = dispatcher_peer(l) == Some(peer);
+            n += hit as usize;
+            !hit
+        })
+        .collect();
+    if n == 0 {
+        return (existing.to_string(), 0);
+    }
+    let text = if kept.is_empty() { String::new() } else { kept.join("\r\n") + "\r\n" };
+    (text, n)
+}
+
+/// PowerShell for an elevated prompt that removes every dispatcher line for `peer` from `path`
+/// (administrators_authorized_keys) and re-locks its ACL, the revoke counterpart of `elevated_commands`.
+/// The regex matches what `dispatcher_peer` matches: a `command=` line with `peer-dispatch.ps1 -Peer <id>` or
+/// `peer-dispatch.ps1\" -Peer <id>` where the id is not followed by another id character. Case-sensitive (`-cnotmatch`).
+pub fn elevated_remove_commands(path: &str, peer: &str) -> Result<String> {
+    if peer.is_empty() || peer.len() > 32 || !peer.chars().all(peer_id_char) {
+        return bad("bad peer id");
+    }
+    let q = |s: &str| s.replace('\'', "''");
+    Ok(format!(
+        "# wooloo: revoke a paired device's access to this PC (run in PowerShell as Administrator)\n# Removes every key line for device id '{peer}' from the OpenSSH admin keys file and keeps the file's permissions as sshd requires.\n$p = '{}'\n$re = '^\\s*command=.*peer-dispatch\\.ps1(\\\\\")? -Peer {peer}(?![a-z0-9-])'\nif (Test-Path $p) {{ $keep = @(Get-Content -Path $p | Where-Object {{ $_ -cnotmatch $re }}); Set-Content -Path $p -Value $keep -Encoding ascii; icacls $p /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' }}",
+        q(path)
+    ))
+}
+
+/// Default label for a client-only code: the device model if known (control characters dropped, trimmed, at most
+/// 64 characters), else `fallback`. Always passes the pairing-code label rule.
+pub fn client_label(given: Option<&str>, model: Option<&str>, fallback: &str) -> String {
+    let clean = |s: &str| -> String {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        s.trim().chars().take(64).collect::<String>().trim().to_string()
+    };
+    [given, model].into_iter().flatten().map(clean).find(|s| !s.is_empty()).unwrap_or_else(|| fallback.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1435,128 @@ mod tests {
             let pk = PublicKey::from_openssh(k).unwrap();
             assert_eq!(pk.fingerprint(HashAlg::Sha256).to_string(), fp, "{k}");
             assert_eq!(fingerprint(k).unwrap(), fp);
+        }
+    }
+
+    fn io_err(kind: std::io::ErrorKind) -> std::io::Result<String> {
+        Err(std::io::Error::new(kind, "simulated"))
+    }
+
+    #[test]
+    fn server_check_never_reports_clear_when_file_unreadable() {
+        let (k1, k2) = (ed_key(1), ed_key(2));
+        let path = "C:\\ProgramData\\ssh\\administrators_authorized_keys";
+        let line = authorized_keys_line("C:/x/peer-dispatch.ps1", "pixel", None, &k1).unwrap();
+        // missing file: nothing paired yet
+        let c = server_conflict_check(io_err(std::io::ErrorKind::NotFound), path, "pixel", &k2);
+        assert_eq!(c.status, CheckStatus::Clear);
+        assert!(c.is_safe());
+        // the admin file when not elevated: PermissionDenied must be Unavailable + needs_elevation, never Clear
+        let c = server_conflict_check(io_err(std::io::ErrorKind::PermissionDenied), path, "pixel", &k2);
+        assert_eq!(c.status, CheckStatus::Unavailable);
+        assert!(c.needs_elevation);
+        assert!(!c.is_safe());
+        let m = c.message.unwrap();
+        assert!(m.starts_with("Couldn't check whether this PC already has a paired device with id 'pixel'"), "{m}");
+        assert!(m.contains(path) && m.contains("administrator"), "{m}");
+        // any other read error: Unavailable too, without the elevation hint
+        let c = server_conflict_check(io_err(std::io::ErrorKind::InvalidData), path, "pixel", &k2);
+        assert_eq!(c.status, CheckStatus::Unavailable);
+        assert!(!c.needs_elevation && !c.is_safe());
+        // readable: conflict / same key / other id
+        let c = server_conflict_check(Ok(format!("{line}\r\n")), path, "pixel", &k2);
+        assert_eq!(c.status, CheckStatus::Conflict);
+        assert_eq!(c.existing_fingerprints, vec![fingerprint(&k1).unwrap()]);
+        assert!(c.message.unwrap().contains("id 'pixel'"));
+        assert_eq!(server_conflict_check(Ok(line.clone()), path, "pixel", &k1).status, CheckStatus::Clear);
+        assert_eq!(server_conflict_check(Ok(line), path, "pixel-2", &k2).status, CheckStatus::Clear);
+        // serialized shape the UI reads
+        let j = serde_json::to_value(server_conflict_check(io_err(std::io::ErrorKind::PermissionDenied), path, "p", &k2)).unwrap();
+        assert_eq!(j["status"], "unavailable");
+        assert_eq!(j["needs_elevation"], true);
+        assert_eq!(serde_json::to_value(ConflictCheck::not_applicable()).unwrap()["status"], "not_applicable");
+    }
+
+    #[test]
+    fn client_half_host_key_collision() {
+        let (h1, h2) = (ed_key(3), ed_key(4));
+        let path = "C:/Users/r/.ssh/wooloo_peers/studio.known_hosts";
+        let kh = known_hosts_line("studio", &h1);
+        // no pinned key yet
+        assert_eq!(client_conflict_check(io_err(std::io::ErrorKind::NotFound), path, "studio", &h2).status, CheckStatus::Clear);
+        // same host key: re-pair (e.g. the PC's address changed), no warning
+        assert_eq!(client_conflict_check(Ok(kh.clone()), path, "studio", &h1).status, CheckStatus::Clear);
+        assert_eq!(client_conflict_check(Ok(kh.clone()), path, "studio", &format!("{h1}\n")).status, CheckStatus::Clear);
+        // a second computer with the same label: different host key -> conflict naming the pinned key
+        let c = client_conflict_check(Ok(kh.clone()), path, "studio", &h2);
+        assert_eq!(c.status, CheckStatus::Conflict);
+        assert_eq!(c.existing_fingerprints, vec![fingerprint(&h1).unwrap()]);
+        let m = c.message.unwrap();
+        assert!(m.contains("paired computer with id 'studio'") && m.contains(&fingerprint(&h1).unwrap()), "{m}");
+        // garbage in the file still counts (accepting overwrites it)
+        let c = client_conflict_check(Ok("wooloo-peer-studio\n".into()), path, "studio", &h2);
+        assert_eq!(c.status, CheckStatus::Conflict);
+        assert_eq!(c.existing_fingerprints, vec!["(unreadable key)".to_string()]);
+        // comments and blank lines are ignored
+        assert_eq!(client_conflict_check(Ok("# x\n\n".into()), path, "studio", &h2).status, CheckStatus::Clear);
+        // unreadable file: Unavailable, not Clear
+        let c = client_conflict_check(io_err(std::io::ErrorKind::PermissionDenied), path, "studio", &h2);
+        assert_eq!(c.status, CheckStatus::Unavailable);
+        assert!(c.message.unwrap().starts_with("Couldn't check whether this device already has a paired computer with id 'studio'"));
+
+        // Android credential-store variant
+        assert_eq!(stored_host_conflict_check(None, "studio", &h2).status, CheckStatus::Clear);
+        assert_eq!(stored_host_conflict_check(Some(Ok(h1.clone())), "studio", &h1).status, CheckStatus::Clear);
+        let c = stored_host_conflict_check(Some(Ok(h1.clone())), "studio", &h2);
+        assert_eq!(c.status, CheckStatus::Conflict);
+        assert_eq!(c.existing_fingerprints, vec![fingerprint(&h1).unwrap()]);
+        let c = stored_host_conflict_check(Some(Err("bad json".into())), "studio", &h2);
+        assert_eq!(c.status, CheckStatus::Conflict);
+        assert!(c.existing_fingerprints[0].contains("bad json"));
+    }
+
+    #[test]
+    fn revoke_removes_whole_id_lines_only() {
+        let (k1, k2, k3) = (ed_key(1), ed_key(2), ed_key(3));
+        let plain = authorized_keys_line("C:/Users/r/AppData/Roaming/wooloo/peer-dispatch.ps1", "mac", None, &k1).unwrap();
+        let quoted = authorized_keys_line("C:/Users/A B/peer-dispatch.ps1", "mac", Some("C:/Program Files/herdr.exe"), &k2).unwrap();
+        let other = authorized_keys_line("C:/Users/r/AppData/Roaming/wooloo/peer-dispatch.ps1", "mac-studio", None, &k3).unwrap();
+        let text = format!("ssh-rsa AAAAunrelated me@laptop\r\n{plain}\r\n{other}\r\n{quoted}\r\n");
+        assert_eq!(
+            dispatcher_entries(&text),
+            vec![("mac".to_string(), k1.clone()), ("mac-studio".to_string(), k3.clone()), ("mac".to_string(), k2.clone())]
+        );
+        let (out, n) = remove_peer_lines(&text, "mac");
+        assert_eq!(n, 2);
+        assert_eq!(out, format!("ssh-rsa AAAAunrelated me@laptop\r\n{other}\r\n"));
+        // nothing to remove: text untouched (no line-ending rewrite)
+        let (same, n) = remove_peer_lines("a\nb", "mac");
+        assert_eq!((same.as_str(), n), ("a\nb", 0));
+        // removing the last line leaves an empty file
+        assert_eq!(remove_peer_lines(&format!("{plain}\r\n"), "mac"), (String::new(), 1));
+        // the elevated script: quoted path, id checked
+        let s = elevated_remove_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", "mac").unwrap();
+        assert!(s.contains("$p = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'"), "{s}");
+        assert!(s.contains(r#"$re = '^\s*command=.*peer-dispatch\.ps1(\\")? -Peer mac(?![a-z0-9-])'"#), "{s}");
+        assert!(s.contains("-cnotmatch $re") && s.contains("icacls $p /inheritance:r"), "{s}");
+        assert!(elevated_remove_commands("p", "Mac").is_err());
+        assert!(elevated_remove_commands("p", "a'b").is_err());
+        assert!(elevated_remove_commands("p", "").is_err());
+        assert!(elevated_remove_commands("it's", "mac").unwrap().contains("$p = 'it''s'"));
+    }
+
+    #[test]
+    fn client_label_defaults() {
+        assert_eq!(client_label(None, Some("Pixel 9 Pro XL"), "Android phone"), "Pixel 9 Pro XL");
+        assert_eq!(client_label(Some("  My phone "), Some("Pixel"), "Android phone"), "My phone");
+        assert_eq!(client_label(Some("   "), None, "Android phone"), "Android phone");
+        assert_eq!(client_label(None, Some("\n\t"), "Android phone"), "Android phone");
+        assert_eq!(client_label(None, Some("Pix\u{7}el"), "x"), "Pixel");
+        let long = "a".repeat(100);
+        assert_eq!(client_label(Some(&long), None, "x").chars().count(), 64);
+        for l in [client_label(None, Some("Pixel 9 Pro XL"), "Android phone"), client_label(Some(&long), None, "x")] {
+            let c = ClientPairCode { public_key: ed_key(9), label: l };
+            assert!(c.validate().is_ok());
         }
     }
 }

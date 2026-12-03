@@ -6,11 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Proc;
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager, State};
+use wooloo_core::clients::{self, ClientsFile};
 use wooloo_core::machines::Machine;
-use wooloo_core::pairing::{self, PairCode};
+use wooloo_core::pairing::{self, AnyPairCode, ConflictCheck, PairCode};
 
 const KEY_FILE: &str = "wooloo_peer_ed25519";
 const DISPATCHER: &str = "peer-dispatch.ps1";
+/// Desktop bookkeeping of devices this PC authorized (wooloo_core::clients), in the app config dir.
+const CLIENTS_FILE: &str = "clients.toml";
+/// Android has no sshd: it can pair with a computer (full code) but can't let another device in (client code).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const CANT_HOST: &str = "this device can't host connections: it can only connect to a computer. Paste the other computer's code (it starts with wooloo-pair-v1:), not a phone's code.";
 
 fn config_dir(h: &AppHandle) -> Res<PathBuf> {
     h.path().app_config_dir().map_err(|e| format!("cannot find the wooloo config directory: {e}"))
@@ -41,6 +47,7 @@ fn copy_bundled(app: &AppHandle, cfg: &std::path::Path) {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn home() -> Res<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).ok_or_else(|| "no home directory".to_string())
 }
@@ -120,11 +127,13 @@ fn host_key() -> Res<String> {
 }
 
 /// (member of the Administrators group, running elevated). sshd reads administrators_authorized_keys for members.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn admin_flags() -> (bool, bool) {
     run("whoami", &["/groups"]).map(|t| pairing::admin_flags(&t)).unwrap_or((false, false))
 }
 
 /// Writing C:\\ProgramData\\ssh\\administrators_authorized_keys and icacls need elevation; ~/.ssh/authorized_keys does not.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn is_admin() -> bool {
     admin_flags().0
 }
@@ -229,21 +238,88 @@ pub fn pair_local_info(app: AppHandle, target: String, session: Option<String>, 
     })
 }
 
+/// This device's client-only code (`wooloo-pair-client-v1:`), for a device with no sshd (Android).
 #[derive(Serialize)]
-pub struct Review {
-    label: String,
-    target: String,
-    session: String,
-    herdr_version: String,
+pub struct ClientLocalInfo {
+    /// Always "client".
+    kind: &'static str,
+    /// The code to send to the computer (text; the UI offers copy / Share).
+    code: String,
     peer_id: String,
+    /// The label in the code: the given one, else the device model, else "Android phone".
+    label: String,
+    /// `SHA256:...` of this device's key; the computer's review shows the same value.
     public_fp: String,
-    host_fp: String,
-    admin: bool,
-    authorized_keys_path: String,
-    /// Absolute path of this PC's herdr executable, for display (None if not found).
-    herdr_path: Option<String>,
 }
 
+/// Device model from Android's system properties (`getprop ro.product.model`, e.g. "Pixel 9 Pro XL").
+#[cfg(target_os = "android")]
+fn device_model() -> Option<String> {
+    run("getprop", &["ro.product.model"]).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Builds this device's client-only pairing code (Android only: it has no sshd, host key, Herdr or session, so
+/// it can't make a full code). The key comes from the credential store; desktop returns an error and uses
+/// `pair_local_info`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn pair_local_client_info(label: Option<String>) -> Res<ClientLocalInfo> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = label;
+        Err("pair_local_client_info is only for devices that can't host connections (Android); this computer makes a full code with pair_local_info".into())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let store = wooloo_core::peer_store::credential_store().ok_or_else(|| "credential store not initialized".to_string())?;
+        let public_key = store.ensure_device_key().map_err(s)?;
+        let c = pairing::ClientPairCode {
+            public_key: public_key.clone(),
+            label: pairing::client_label(label.as_deref(), device_model().as_deref(), "Android phone"),
+        };
+        Ok(ClientLocalInfo {
+            kind: "client",
+            code: c.encode().map_err(s)?,
+            peer_id: c.peer_id(),
+            public_fp: pairing::fingerprint(&public_key).map_err(s)?,
+            label: c.label,
+        })
+    }
+}
+
+fn kind_name(c: &AnyPairCode) -> &'static str {
+    match c {
+        AnyPairCode::Full(_) => "full",
+        AnyPairCode::Client(_) => "client",
+    }
+}
+
+#[derive(Serialize)]
+pub struct Review {
+    /// "full" (`wooloo-pair-v1`: a computer this device will also connect to) or "client"
+    /// (`wooloo-pair-client-v1`: a phone that only connects to this PC).
+    kind: &'static str,
+    label: String,
+    peer_id: String,
+    /// `SHA256:...` of the key this PC will authorize.
+    public_fp: String,
+    /// Full codes only (None for "client").
+    target: Option<String>,
+    session: Option<String>,
+    herdr_version: Option<String>,
+    host_fp: Option<String>,
+    admin: bool,
+    /// The file the server half writes; None when this device has no server half (Android).
+    authorized_keys_path: Option<String>,
+    /// Absolute path of this PC's herdr executable, for display (None if not found).
+    herdr_path: Option<String>,
+    /// Server half: would accepting replace another device's key under this peer id in authorized_keys?
+    /// `status` "unavailable" means the file could not be read (admin file, not elevated): NOT safe, say so.
+    conflict: ConflictCheck,
+    /// Client half: would accepting replace a different computer's pinned host key under this peer id?
+    host_conflict: ConflictCheck,
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn authorized_keys_path(admin: bool) -> Res<PathBuf> {
     if admin {
         let pd = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
@@ -253,28 +329,90 @@ fn authorized_keys_path(admin: bool) -> Res<PathBuf> {
     }
 }
 
-/// Decodes and validates a pasted code and returns what the user must check before accepting.
+/// Server-half collision check: (admin, authorized_keys path, check). Reads the same file `pair_accept` writes.
+#[cfg(not(target_os = "android"))]
+fn server_check(peer: &str, public_key: &str) -> Res<(bool, Option<String>, ConflictCheck)> {
+    let admin = is_admin();
+    let ak = authorized_keys_path(admin)?;
+    let shown = ak.display().to_string();
+    let check = pairing::server_conflict_check(std::fs::read_to_string(&ak), &shown, peer, public_key);
+    Ok((admin, Some(shown), check))
+}
+
+#[cfg(target_os = "android")]
+fn server_check(_peer: &str, _public_key: &str) -> Res<(bool, Option<String>, ConflictCheck)> {
+    Ok((false, None, ConflictCheck::not_applicable()))
+}
+
+/// Client-half collision check: is a different host key already pinned for this peer id?
+/// Desktop: `~/.ssh/wooloo_peers/<id>.known_hosts`. Android: the credential store's `peers/<id>.json`.
+fn client_check(peer: &str, host_key: &str) -> ConflictCheck {
+    #[cfg(not(target_os = "android"))]
+    {
+        match home() {
+            Ok(h) => {
+                let p = h.join(".ssh").join("wooloo_peers").join(format!("{peer}.known_hosts"));
+                pairing::client_conflict_check(std::fs::read_to_string(&p), &p.display().to_string(), peer, host_key)
+            }
+            Err(e) => ConflictCheck::unavailable(format!("Couldn't check whether this device already has a paired computer with id '{peer}': {e}. Accepting replaces any existing pairing with this id."), false),
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let unavailable = |why: String| ConflictCheck::unavailable(format!("Couldn't check whether this device already has a paired computer with id '{peer}': {why}. Accepting replaces any existing pairing with this id."), false);
+        let Some(store) = wooloo_core::peer_store::credential_store() else { return unavailable("credential store not initialized".into()) };
+        match store.list() {
+            Err(e) => unavailable(e.to_string()),
+            Ok(ids) => {
+                let existing = ids.iter().any(|i| i == peer).then(|| store.get(peer).map(|c| c.host_key.clone()).map_err(|e| e.to_string()));
+                pairing::stored_host_conflict_check(existing, peer, host_key)
+            }
+        }
+    }
+}
+
+/// Decodes and validates a pasted code (either kind) and returns what the user must check before accepting,
+/// including both collision checks.
 #[tauri::command]
 pub fn pair_review(code: String) -> Res<Review> {
-    let c = PairCode::decode(&code).map_err(s)?;
-    let admin = is_admin();
+    let c = pairing::decode_any(&code).map_err(s)?;
+    #[cfg(target_os = "android")]
+    if matches!(c, AnyPairCode::Client(_)) {
+        return Err(CANT_HOST.into());
+    }
+    let peer = c.peer_id();
+    let public_fp = pairing::fingerprint(c.public_key()).map_err(s)?;
+    let (admin, authorized_keys_path, conflict) = server_check(&peer, c.public_key())?;
+    let full = match &c {
+        AnyPairCode::Full(f) => Some(f),
+        AnyPairCode::Client(_) => None,
+    };
+    let host_conflict = full.map(|f| client_check(&peer, &f.host_key)).unwrap_or_else(ConflictCheck::not_applicable);
     Ok(Review {
-        peer_id: c.peer_id(),
-        public_fp: pairing::fingerprint(&c.public_key).map_err(s)?,
-        host_fp: pairing::fingerprint(&c.host_key).map_err(s)?,
-        authorized_keys_path: authorized_keys_path(admin)?.display().to_string(),
-        label: c.label,
-        target: c.target,
-        session: c.session,
-        herdr_version: c.herdr_version,
+        kind: kind_name(&c),
+        label: c.label().to_string(),
+        peer_id: peer,
+        public_fp,
+        target: full.map(|f| f.target.clone()),
+        session: full.map(|f| f.session.clone()),
+        herdr_version: full.map(|f| f.herdr_version.clone()),
+        host_fp: full.map(|f| pairing::fingerprint(&f.host_key)).transpose().map_err(s)?,
         admin,
+        authorized_keys_path,
         herdr_path: herdr_path(),
+        conflict,
+        host_conflict,
     })
 }
 
 #[derive(Serialize)]
 pub struct Accepted {
-    machine: Machine,
+    /// "full" or "client", as in Review.
+    kind: &'static str,
+    /// The paired device's label (use this, not machine.label: a client code has no machine).
+    label: String,
+    /// The machine row this device now connects to; None for a client code (the phone only connects in).
+    machine: Option<Machine>,
     peer_id: String,
     /// Set when the authorized_keys file could not be written (not elevated): add this line by hand, see docs.
     needs_elevation: Option<String>,
@@ -282,7 +420,8 @@ pub struct Accepted {
     elevated_commands: Option<String>,
     /// Why the write was skipped or failed (not elevated / the OS error), when `needs_elevation` is set.
     elevation_reason: Option<String>,
-    authorized_keys_path: String,
+    /// The file the server half wrote (or needs elevation to write); None when there is no server half (Android).
+    authorized_keys_path: Option<String>,
     /// Ids of earlier rows for this same peer that were replaced (the UI drops them).
     replaced: Vec<String>,
 }
@@ -294,8 +433,12 @@ enum KeysOutcome {
     NeedsElevation(String),
 }
 
+/// Read-modify-write of an authorized_keys file with the elevation handling both add and revoke share:
+/// admin file + not elevated -> NeedsElevation without touching it; PermissionDenied on read/write ->
+/// NeedsElevation; `edit` returns (new text, changed). The admin file's ACL is (re)set after a write, and
+/// also when unchanged if `acl_always` (the add path, as before).
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn write_keys(path: &Path, peer: &str, line: &str, admin: bool, elevated: bool) -> Res<KeysOutcome> {
+fn update_keys(path: &Path, admin: bool, elevated: bool, acl_always: bool, edit: impl FnOnce(&str) -> (String, bool)) -> Res<KeysOutcome> {
     use std::io::ErrorKind::PermissionDenied;
     if admin && !elevated {
         return Ok(KeysOutcome::NeedsElevation(format!(
@@ -307,23 +450,23 @@ fn write_keys(path: &Path, peer: &str, line: &str, admin: bool, elevated: bool) 
         let msg = format!("cannot {what} {}: {e}", path.display());
         if e.kind() == PermissionDenied { Ok(KeysOutcome::NeedsElevation(msg)) } else { Err(msg) }
     };
-    if let Some(d) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(d) {
-            return denied("create directory for", e);
-        }
-    }
     let old = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return denied("read", e),
     };
-    let (text, changed) = pairing::merge_authorized_keys(&old, peer, line);
+    let (text, changed) = edit(&old);
     if changed {
+        if let Some(d) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(d) {
+                return denied("create directory for", e);
+            }
+        }
         if let Err(e) = std::fs::write(path, text) {
             return denied("write", e);
         }
     }
-    if admin {
+    if admin && (changed || acl_always) {
         // sshd ignores administrators_authorized_keys unless only SYSTEM and Administrators may touch it.
         let o = proc("icacls")
             .arg(path)
@@ -344,6 +487,32 @@ fn write_keys(path: &Path, peer: &str, line: &str, admin: bool, elevated: bool) 
     Ok(KeysOutcome::Written)
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn write_keys(path: &Path, peer: &str, line: &str, admin: bool, elevated: bool) -> Res<KeysOutcome> {
+    update_keys(path, admin, elevated, true, |old| pairing::merge_authorized_keys(old, peer, line))
+}
+
+/// Serializes read-modify-write of clients.toml between concurrent commands.
+static CLIENTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Loads clients.toml, applies `f`, saves if it returns true.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn with_clients<T>(cfg: &Path, f: impl FnOnce(&mut ClientsFile) -> (T, bool)) -> Res<T> {
+    let _g = CLIENTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = cfg.join(CLIENTS_FILE);
+    let mut file = ClientsFile::load(&path).map_err(s)?;
+    let (r, changed) = f(&mut file);
+    if changed {
+        file.save(&path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    }
+    Ok(r)
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 /// Installs the pairing on this PC after the user confirmed the fingerprints in the dialog.
 #[tauri::command(rename_all = "snake_case")]
 pub fn pair_accept(app: AppHandle, state: State<App>, code: String, include_ssh_config: bool) -> Res<Accepted> {
@@ -356,41 +525,61 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into())
 }
 
-fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_ssh_config: bool) -> Res<Accepted> {
-    let app = app.clone();
-    let c = PairCode::decode(&code).map_err(s)?;
-    let peer = c.peer_id();
-    let cfg = config_dir(&app)?;
-    std::fs::create_dir_all(&cfg).map_err(io("create directory", &cfg))?;
+/// What the server half did (all None/empty when there is no server half).
+#[derive(Default)]
+struct ServerHalf {
+    needs_elevation: Option<String>,
+    elevated_commands: Option<String>,
+    elevation_reason: Option<String>,
+    authorized_keys_path: Option<String>,
+}
 
-    // 1-3 (desktop): dispatcher, authorized_keys entry for the peer, ~/.ssh/wooloo_peers files for system ssh.
+/// Server half (desktop): lets the code's device into THIS PC. Dispatcher, a clients.toml record, then the
+/// authorized_keys entry (forced command, restrict). Uses only the code's publicKey + label, so it serves both kinds.
+#[cfg(not(target_os = "android"))]
+fn server_half(app: &AppHandle, cfg: &Path, c: &AnyPairCode, peer: &str) -> Res<ServerHalf> {
+    // 1. dispatcher: copy the bundled script into the app config dir
+    let src = app.path().resolve(format!("resources/{DISPATCHER}"), BaseDirectory::Resource).map_err(|e| format!("cannot locate bundled resources/{DISPATCHER}: {e}"))?;
+    let dst = cfg.join(DISPATCHER);
+    std::fs::copy(&src, &dst).map_err(|e| format!("cannot copy dispatcher {} to {}: {e}", src.display(), dst.display()))?;
+    copy_bundled(app, cfg);
+
+    // 2. record who this key belongs to BEFORE authorizing it, so an authorized key is never missing from
+    //    list_paired_clients (a failed write below leaves a record that lists as not authorized, removable).
+    let kind = match c {
+        AnyPairCode::Full(_) => clients::ClientKind::Full,
+        AnyPairCode::Client(_) => clients::ClientKind::Client,
+    };
+    let rec = clients::PairedClient::new(peer.to_string(), c.label().to_string(), kind, c.public_key().to_string(), now_ms()).map_err(s)?;
+    with_clients(cfg, |f| {
+        f.upsert(rec);
+        ((), true)
+    })?;
+
+    // 3. authorized_keys entry for the peer's key (forced command, restrict)
+    let (admin, elevated) = admin_flags();
+    let ak = authorized_keys_path(admin)?;
+    let hp = herdr_path();
+    let line = pairing::authorized_keys_line(&dst.to_string_lossy(), peer, hp.as_deref(), c.public_key()).map_err(s)?;
+    // Not elevated: never fail the pairing. Hand the user the exact line and the elevated commands instead.
+    let (needs_elevation, elevated_commands, elevation_reason) = match write_keys(&ak, peer, &line, admin, elevated)? {
+        KeysOutcome::Written => (None, None, None),
+        KeysOutcome::NeedsElevation(why) => (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), &line)), Some(why)),
+    };
+    Ok(ServerHalf { needs_elevation, elevated_commands, elevation_reason, authorized_keys_path: Some(ak.display().to_string()) })
+}
+
+/// Client half: lets THIS device into the code's computer. Desktop: `~/.ssh/wooloo_peers` files for system ssh
+/// (+ optional Include line). Android: the app-private credential store (docs/android-sync.md §6). Then the
+/// machine row in machines.toml (re-pairing replaces the old entry), started right away.
+fn client_half(state: &State<App>, cfg: &Path, c: &PairCode, peer: &str, include_ssh_config: bool) -> Res<(Machine, Vec<String>)> {
     #[cfg(not(target_os = "android"))]
-    let (needs_elevation, elevated_commands, elevation_reason, ak) = {
-        // 1. dispatcher: copy the bundled script into the app config dir
-        let src = app.path().resolve(format!("resources/{DISPATCHER}"), BaseDirectory::Resource).map_err(|e| format!("cannot locate bundled resources/{DISPATCHER}: {e}"))?;
-        let dst = cfg.join(DISPATCHER);
-        std::fs::copy(&src, &dst).map_err(|e| format!("cannot copy dispatcher {} to {}: {e}", src.display(), dst.display()))?;
-        copy_bundled(&app, &cfg);
-
-        // 2. authorized_keys entry for the peer's key (forced command, restrict)
-        let (admin, elevated) = admin_flags();
-        let ak = authorized_keys_path(admin)?;
-        let hp = herdr_path();
-        let line = pairing::authorized_keys_line(&dst.to_string_lossy(), &peer, hp.as_deref(), &c.public_key).map_err(s)?;
-        // Not elevated: never fail the pairing. Hand the user the exact line and the elevated commands instead.
-        let (needs_elevation, elevated_commands, elevation_reason) = match write_keys(&ak, &peer, &line, admin, elevated)? {
-            KeysOutcome::Written => (None, None, None),
-            KeysOutcome::NeedsElevation(why) => {
-                (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), &line)), Some(why))
-            }
-        };
-
-        // 3. ssh files for this PC -> peer
+    {
         let dir = home()?.join(".ssh").join("wooloo_peers");
         std::fs::create_dir_all(&dir).map_err(io("create directory", &dir))?;
         let kh = dir.join(format!("{peer}.known_hosts"));
-        std::fs::write(&kh, pairing::known_hosts_line(&peer, &c.host_key)).map_err(io("write", &kh))?;
-        let conf = pairing::ssh_conf(&peer, &c.target, &cfg.join(KEY_FILE).to_string_lossy(), &kh.to_string_lossy()).map_err(s)?;
+        std::fs::write(&kh, pairing::known_hosts_line(peer, &c.host_key)).map_err(io("write", &kh))?;
+        let conf = pairing::ssh_conf(peer, &c.target, &cfg.join(KEY_FILE).to_string_lossy(), &kh.to_string_lossy()).map_err(s)?;
         let confp = dir.join(format!("{peer}.conf"));
         std::fs::write(&confp, conf).map_err(io("write", &confp))?;
         if include_ssh_config {
@@ -404,20 +593,15 @@ fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_
                 std::fs::write(&cp, new).map_err(io("write", &cp))?;
             }
         }
-        (needs_elevation, elevated_commands, elevation_reason, ak.display().to_string())
-    };
-    // Android: no sshd (nothing to authorize, no dispatcher) and no system ssh or ~/.ssh. Store the peer's target
-    // and pinned host key in the app-private credential store for the embedded transport (docs/android-sync.md §6).
+    }
     #[cfg(target_os = "android")]
-    let (needs_elevation, elevated_commands, elevation_reason, ak) = {
-        let _ = include_ssh_config;
+    {
+        let _ = (cfg, include_ssh_config);
         let store = wooloo_core::peer_store::credential_store().ok_or_else(|| "credential store not initialized".to_string())?;
         store.ensure_device_key().map_err(s)?;
-        store.put(&c).map_err(s)?;
-        (None, None, None, String::new())
-    };
+        store.put(c).map_err(s)?;
+    }
 
-    // 4. the machine in machines.toml (re-pairing replaces the old entry), started right away
     let host_alias = format!("wooloo-peer-{peer}");
     let (m, replaced) = {
         let mut f = state.file.lock().unwrap_or_else(|e| e.into_inner());
@@ -438,5 +622,150 @@ fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_
         }
     }
     state.start(&m);
-    Ok(Accepted { replaced, machine: m, peer_id: peer, needs_elevation, elevated_commands, elevation_reason, authorized_keys_path: ak })
+    Ok((m, replaced))
+}
+
+/// PC + full code: both halves (as before). PC + client code: server half only. Android + full code: client
+/// half only. Android + client code: refused.
+fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_ssh_config: bool) -> Res<Accepted> {
+    let c = pairing::decode_any(&code).map_err(s)?;
+    #[cfg(target_os = "android")]
+    if matches!(c, AnyPairCode::Client(_)) {
+        return Err(CANT_HOST.into());
+    }
+    let peer = c.peer_id();
+    let cfg = config_dir(app)?;
+    std::fs::create_dir_all(&cfg).map_err(io("create directory", &cfg))?;
+
+    #[cfg(not(target_os = "android"))]
+    let server = server_half(app, &cfg, &c, &peer)?;
+    #[cfg(target_os = "android")]
+    let server = ServerHalf::default(); // no sshd: nothing to authorize, no dispatcher
+
+    let (machine, replaced) = match &c {
+        AnyPairCode::Full(full) => {
+            let (m, r) = client_half(state, &cfg, full, &peer, include_ssh_config)?;
+            (Some(m), r)
+        }
+        AnyPairCode::Client(_) => (None, Vec::new()), // nothing to connect to
+    };
+    Ok(Accepted {
+        kind: kind_name(&c),
+        label: c.label().to_string(),
+        machine,
+        peer_id: peer,
+        needs_elevation: server.needs_elevation,
+        elevated_commands: server.elevated_commands,
+        elevation_reason: server.elevation_reason,
+        authorized_keys_path: server.authorized_keys_path,
+        replaced,
+    })
+}
+
+// ---- Paired devices this PC authorized: list / revoke (desktop) ---------------------------------------------
+
+/// Every device that can log in to this PC through pairing: clients.toml records merged with the dispatcher
+/// entries in authorized_keys (see wooloo_core::clients::ClientEntry; `authorized` null = the file could not be
+/// read, usually administrators_authorized_keys when not elevated). Android: always empty (it hosts nothing).
+#[tauri::command]
+pub fn list_paired_clients(app: AppHandle) -> Res<Vec<clients::ClientEntry>> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let cfg = config_dir(&app)?;
+        let file = with_clients(&cfg, |f| (f.clone(), false))?;
+        let ak = authorized_keys_path(is_admin())?;
+        let text = match std::fs::read_to_string(&ak) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+            Err(_) => None,
+        };
+        Ok(clients::list_entries(&file, text.as_deref()))
+    }
+}
+
+#[derive(Serialize)]
+pub struct Removed {
+    peer_id: String,
+    /// authorized_keys lines removed (0 when elevation is needed: nothing was written).
+    removed_lines: usize,
+    /// The admin keys file needs an elevated prompt: show `elevated_commands` like pair_accept's elevation step.
+    needs_elevation: bool,
+    /// PowerShell to paste into an elevated prompt (set with `needs_elevation`).
+    elevated_commands: Option<String>,
+    /// Why the write was skipped or failed (set with `needs_elevation`).
+    elevation_reason: Option<String>,
+    authorized_keys_path: String,
+    /// The clients.toml record is gone. False while elevation is pending: the record stays (removal_pending)
+    /// until the user ran the commands and the UI calls forget_paired_client.
+    forgotten: bool,
+}
+
+/// Revokes a paired device's access to this PC: strips every authorized_keys dispatcher line for `peer_id`
+/// (whole-id match), then drops its clients.toml record. Admin file and not elevated: returns the elevated
+/// PowerShell instead (same pattern as pair_accept) and marks the record removal_pending. Leaves any machine
+/// row / ssh files for that peer alone (that is the other direction; remove_machine handles it).
+#[tauri::command(rename_all = "snake_case")]
+pub fn remove_paired_client(app: AppHandle, peer_id: String) -> Res<Removed> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, peer_id);
+        Err(CANT_HOST.into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let peer = peer_id.trim().to_string();
+        if peer.is_empty() || peer.len() > 32 || !peer.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(format!("bad peer id {peer:?}"));
+        }
+        let cfg = config_dir(&app)?;
+        let (admin, elevated) = admin_flags();
+        let ak = authorized_keys_path(admin)?;
+        let shown = ak.display().to_string();
+        let mut removed = 0usize;
+        let outcome = update_keys(&ak, admin, elevated, false, |old| {
+            let (t, n) = pairing::remove_peer_lines(old, &peer);
+            removed = n;
+            (t, n > 0)
+        })?;
+        match outcome {
+            KeysOutcome::Written => {
+                with_clients(&cfg, |f| {
+                    let had = f.remove(&peer);
+                    ((), had)
+                })?;
+                Ok(Removed { peer_id: peer, removed_lines: removed, needs_elevation: false, elevated_commands: None, elevation_reason: None, authorized_keys_path: shown, forgotten: true })
+            }
+            KeysOutcome::NeedsElevation(why) => {
+                with_clients(&cfg, |f| {
+                    let had = f.mark_removal_pending(&peer);
+                    ((), had)
+                })?;
+                Ok(Removed {
+                    elevated_commands: Some(pairing::elevated_remove_commands(&shown, &peer).map_err(s)?),
+                    peer_id: peer,
+                    removed_lines: 0,
+                    needs_elevation: true,
+                    elevation_reason: Some(why),
+                    authorized_keys_path: shown,
+                    forgotten: false,
+                })
+            }
+        }
+    }
+}
+
+/// Drops a clients.toml record without touching authorized_keys: for after the user ran remove_paired_client's
+/// elevated commands. Returns whether a record existed.
+#[tauri::command(rename_all = "snake_case")]
+pub fn forget_paired_client(app: AppHandle, peer_id: String) -> Res<bool> {
+    let cfg = config_dir(&app)?;
+    with_clients(&cfg, |f| {
+        let had = f.remove(peer_id.trim());
+        (had, had)
+    })
 }
