@@ -27,9 +27,17 @@ button:hover { background: var(--sel); color: var(--text); }
 .space .agent { color: var(--amber); font-size: 10px; }
 .empty { padding: 4px 28px; color: var(--over); font-size: 12px; }
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-#tabs { display: flex; background: var(--panel); border-bottom: 1px solid var(--sel); min-height: 34px; }
+#tabbar { display: flex; align-items: center; background: var(--panel); border-bottom: 1px solid var(--sel); min-height: 34px; }
+#tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; mask-image: linear-gradient(to right, black calc(100% - 16px), transparent); }
+#phone-back { flex: none; font-size: 17px; padding: 6px 12px; }
+#phone-back[hidden] { display: none; }
+#chat-toggle-btn { flex: none; margin-right: 8px; }
+#chat-toggle-btn[hidden] { display: none; }
 .tab { padding: 8px 14px; cursor: pointer; font-size: 13px; color: var(--sub); border-bottom: 2px solid transparent; }
 .tab:hover { background: var(--sel); } .tab.active { color: var(--text); border-bottom-color: var(--accent); background: var(--row); }
+#pane-switch { display: flex; background: var(--panel); border-bottom: 1px solid var(--sel); }
+#pane-switch[hidden] { display: none; }
+.pane-switch { flex: 1; text-align: center; }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--bg); outline: none; }
 #grid { position: absolute; left: 0; top: 0; }
 .pane { position: absolute; overflow: hidden; border: 0; }
@@ -69,6 +77,7 @@ dialog .primary { background: var(--accent); color: #11111B; }
 #notes textarea { flex: 1; resize: none; background: var(--bg); color: var(--text); border: 0; padding: 10px 12px; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; outline: none; }
 #notes textarea.bad { box-shadow: inset 0 0 0 1px var(--red); }
 #notes-btn { margin-left: auto; align-self: center; margin-right: 8px; }
+#pane-compose-wrap[hidden] { display: none; }
 
 /* rail head buttons + machine failure details */
 .rail-btns { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
@@ -98,29 +107,36 @@ dialog .primary { background: var(--accent); color: #11111B; }
 .bubble { max-width: 85%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.4 ui-monospace, Consolas, monospace; }
 .bubble.agent { align-self: flex-start; background: var(--sel); color: var(--text); border-bottom-left-radius: 3px; }
 .bubble.me { align-self: flex-end; background: var(--accent); color: #11111B; border-bottom-right-radius: 3px; font-family: "Segoe UI", system-ui, sans-serif; }
-#att-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px; flex: none; }
-#att-chips:not([hidden]) { padding-bottom: 6px; }
+
+/* Composer (compose.ts): shared by the chat view above and the phone terminal view's own pane-compose-wrap. */
+.att-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px; flex: none; }
+.att-chips:not([hidden]) { padding-bottom: 6px; }
 .chip { display: flex; align-items: center; gap: 4px; background: var(--sel); color: var(--sub); font-size: 11px; padding: 3px 4px 3px 8px; border-radius: 10px; }
 .chip button { padding: 0 2px; color: var(--sub); }
-#compose { display: flex; align-items: flex-end; gap: 4px; flex: none; padding: 8px calc(8px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px)); border-top: 1px solid var(--sel); background: var(--panel); }
+.composer { display: flex; align-items: flex-end; gap: 4px; flex: none; padding: 8px calc(8px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px)); border-top: 1px solid var(--sel); background: var(--panel); }
 .att-btn { flex: none; font-size: 18px; padding: 6px 7px; line-height: 1; }
-#compose-input { flex: 1; min-width: 0; resize: none; max-height: 120px; background: var(--bg); color: var(--text); border: 1px solid var(--surface1); border-radius: 18px; padding: 8px 14px; font: 14px/1.3 "Segoe UI", system-ui, sans-serif; outline: none; }
-#compose-input:focus { border-color: var(--accent); }
-#send-btn { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: #11111B; font-size: 15px; display: grid; place-items: center; padding: 0; }
-#send-btn:hover { background: var(--accent); filter: brightness(1.1); }
+.composer-input { flex: 1; min-width: 0; resize: none; max-height: 120px; background: var(--bg); color: var(--text); border: 1px solid var(--surface1); border-radius: 18px; padding: 8px 14px; font: 14px/1.3 "Segoe UI", system-ui, sans-serif; outline: none; }
+.composer-input:focus { border-color: var(--accent); }
+.composer-send { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: #11111B; font-size: 15px; display: grid; place-items: center; padding: 0; }
+.composer-send:hover { background: var(--accent); filter: brightness(1.1); }
 
 /* Touch screens have no hover: show the machine row's buttons (pair, test, reconnect, remove) all the time. */
 @media (hover: none) {
   .machine-row .acts { display: flex; }
 }
-/* Phone portrait (touch + narrow): the 250px rail and 280px notes side panels leave the terminal no width, so stack
-   them instead. Scoped to hover:none so a narrow desktop window keeps the side-by-side layout. */
+/* Phone portrait (touch + narrow): drill-down navigation, not a shrunken desktop layout. #rail doubles as the
+   overview (machine list -> Space list is the "quick glance" home screen); opening a Space switches to #main,
+   full screen, with one pane shown at a time (.phone-focused) plus a horizontal tab strip and a persistent
+   compose bar underneath for text input (minimal, paste-based -- no on-screen key row). Scoped to hover:none
+   so a narrow desktop window keeps the normal side-by-side layout. */
 @media (max-width: 600px) and (hover: none) {
   #app { flex-direction: column; }
-  #rail { width: auto; max-height: 40%; border-right: 0; border-bottom: 1px solid var(--sel); }
-  #main { min-height: 0; }
-  #tabs { overflow-x: auto; flex: none; }
+  #rail { width: auto; flex: 1; border-right: 0; }
+  #main { display: none; min-height: 0; }
+  body.phone-space #rail { display: none; }
+  body.phone-space #main { display: flex; }
   .tab, #notes-btn { white-space: nowrap; flex: none; }
   #work { flex-direction: column; }
   #notes { width: auto; height: 40%; border-left: 0; border-top: 1px solid var(--sel); }
+  .pane.phone-focused { left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; }
 }

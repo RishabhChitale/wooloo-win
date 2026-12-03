@@ -1,5 +1,6 @@
 import type { PaneSurface, SurfaceEvent } from "./types";
 import { selectionText } from "./selection";
+import { Composer } from "./compose";
 
 // Phone product shape (docs/android-sync.md §10): a chat view, not a ported terminal. One pane visible at a
 // time; incoming "bubbles" come from the cheap agent_status JSON field settling on "idle" with new text, not
@@ -29,12 +30,10 @@ export class ChatView {
   private headEl: HTMLDivElement;
   private toggleEl: HTMLDivElement;
   private listEl: HTMLDivElement;
-  private inputEl: HTMLTextAreaElement;
-  private chips: HTMLDivElement;
+  private composer: Composer;
   private panes: PaneChat[] = [];
   private ids: string[] = [];
   private focused: string | null = null;
-  private pendingFiles: File[] = [];
 
   constructor(private cb: ChatCallbacks) {
     this.el = document.createElement("div");
@@ -44,74 +43,21 @@ export class ChatView {
     this.toggleEl = document.createElement("div"); this.toggleEl.id = "chat-toggle";
     this.headEl.appendChild(this.toggleEl);
     this.listEl = document.createElement("div"); this.listEl.id = "chat-list";
-    const compose = document.createElement("form"); compose.id = "compose";
-    const attBtn = (id: string, label: string, title: string, accept: string, capture?: string) => {
-      const input = document.createElement("input");
-      input.type = "file"; input.id = id; input.accept = accept; input.hidden = true;
-      if (capture) input.setAttribute("capture", capture);
-      input.addEventListener("change", () => { if (input.files?.[0]) this.queueFile(input.files[0]); input.value = ""; });
-      const btn = document.createElement("button");
-      btn.type = "button"; btn.className = "att-btn"; btn.title = title; btn.textContent = label;
-      btn.addEventListener("click", () => input.click());
-      return [input, btn] as const;
-    };
-    const [camIn, camBtn] = attBtn("att-camera", "\u{1F4F7}", "Camera", "image/*", "environment");
-    const [picIn, picBtn] = attBtn("att-photo", "\u{1F5BC}", "Photo library", "image/*");
-    const [fileIn, fileBtn] = attBtn("att-file", "\u{1F4CE}", "File", "*/*");
-    this.chips = document.createElement("div"); this.chips.id = "att-chips"; this.chips.hidden = true;
-    this.inputEl = document.createElement("textarea");
-    this.inputEl.id = "compose-input"; this.inputEl.rows = 1; this.inputEl.placeholder = "Message";
-    this.inputEl.addEventListener("input", () => this.autosize());
-    this.inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); this.submit(); }
+    this.composer = new Composer({
+      send: (text) => {
+        if (!this.focused) return;
+        this.chatOf(this.focused).bubbles.push({ who: "me", text, at: Date.now() });
+        this.cb.send(this.focused, text);
+        this.renderList();
+      },
+      attach: (f) => {
+        if (!this.focused) return;
+        this.chatOf(this.focused).bubbles.push({ who: "me", text: `\u{1F4CE} ${f.name}`, at: Date.now() });
+        this.cb.attach(this.focused, f);
+        this.renderList();
+      },
     });
-    const sendBtn = document.createElement("button");
-    sendBtn.type = "submit"; sendBtn.id = "send-btn"; sendBtn.textContent = "➤"; sendBtn.title = "Send";
-    compose.append(camBtn, picBtn, fileBtn, camIn, picIn, fileIn, this.inputEl, sendBtn);
-    compose.addEventListener("submit", (e) => { e.preventDefault(); this.submit(); });
-    this.el.append(this.headEl, this.listEl, this.chips, compose);
-  }
-
-  private autosize() {
-    this.inputEl.style.height = "auto";
-    this.inputEl.style.height = `${Math.min(120, this.inputEl.scrollHeight)}px`;
-  }
-
-  private queueFile(f: File) {
-    this.pendingFiles.push(f);
-    this.renderChips();
-  }
-
-  private renderChips() {
-    this.chips.replaceChildren();
-    this.chips.hidden = this.pendingFiles.length === 0;
-    this.pendingFiles.forEach((f, i) => {
-      const c = document.createElement("span"); c.className = "chip";
-      c.textContent = f.name;
-      const x = document.createElement("button"); x.type = "button"; x.textContent = "✕";
-      x.addEventListener("click", () => { this.pendingFiles.splice(i, 1); this.renderChips(); });
-      c.appendChild(x);
-      this.chips.appendChild(c);
-    });
-  }
-
-  private submit() {
-    if (!this.focused) return;
-    const text = this.inputEl.value.trim();
-    const files = this.pendingFiles.splice(0, this.pendingFiles.length);
-    this.renderChips();
-    if (!text && files.length === 0) return;
-    const chat = this.chatOf(this.focused);
-    for (const f of files) {
-      chat.bubbles.push({ who: "me", text: `\u{1F4CE} ${f.name}`, at: Date.now() });
-      this.cb.attach(this.focused, f);
-    }
-    if (text) {
-      chat.bubbles.push({ who: "me", text, at: Date.now() });
-      this.cb.send(this.focused, text);
-    }
-    this.inputEl.value = ""; this.autosize();
-    this.renderList();
+    this.el.append(this.headEl, this.listEl, this.composer.el);
   }
 
   private chatOf(id: string): PaneChat {

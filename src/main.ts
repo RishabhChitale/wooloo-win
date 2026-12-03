@@ -1,5 +1,6 @@
 import "./style.css";
 import { getApi, type Api } from "./api";
+import { Composer } from "./compose";
 import { categoryLineColors } from "./theme";
 import { CATEGORY_TITLES, groupSpaces } from "./grouping";
 import { clipboardShortcut, mapKeyEvent } from "./keys";
@@ -18,7 +19,12 @@ const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev
 const app = document.getElementById("app")!;
 app.innerHTML = `
   <aside id="rail"><div class="rail-head"><span>MACHINES</span><span class="rail-btns"><button id="pair" title="Pair with another computer running wooloo">Pair device</button><button id="add" title="Add machine">+ Add</button></span></div><div id="machines"></div></aside>
-  <main id="main"><div id="skew" hidden></div><div id="tabs"></div><div id="work"><div id="panes" tabindex="0"><div id="placeholder">Select a Space</div></div><aside id="notes" hidden></aside></div></main>
+  <main id="main"><div id="skew" hidden></div>
+    <div id="tabbar"><button id="phone-back" title="Back" hidden>&#8592;</button><div id="tabs"></div><button id="chat-toggle-btn" hidden></button></div>
+    <div id="pane-switch" hidden></div>
+    <div id="work"><div id="panes" tabindex="0"><div id="placeholder">Select a Space</div></div><aside id="notes" hidden></aside></div>
+    <div id="pane-compose-wrap" hidden></div>
+  </main>
   <dialog id="dlg"><form method="dialog" id="addform">
     <strong>Add machine</strong>
     <label>Label</label><input name="label" required placeholder="Work PC">
@@ -30,13 +36,21 @@ app.innerHTML = `
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const machinesEl = $("machines"), tabsEl = $("tabs"), panesEl = $("panes"), dlg = $<HTMLDialogElement>("dlg");
 const workEl = $("work");
-const mobileChat = () => window.matchMedia("(max-width: 600px) and (hover: none)").matches;
+const phoneBackBtn = $<HTMLButtonElement>("phone-back"), chatToggleBtn = $<HTMLButtonElement>("chat-toggle-btn");
+const paneComposeWrap = $("pane-compose-wrap"), paneSwitchEl = $("pane-switch");
+const phoneMode = () => window.matchMedia("(max-width: 600px) and (hover: none)").matches;
 
 let api: Api;
 let metas: SpaceMeta[] = [];
 let metaNode = "";
 let syncRows: SyncStatus[] = [];
 let notesOpen = false;
+// Phone drill-down (docs/android-sync.md): #rail is the overview (quick glance); opening a Space switches to
+// #main full screen. "space" is meaningless on desktop/wide-window, where both stay visible side by side.
+let phoneView: "overview" | "space" = "overview";
+// Within a Space on phone, the terminal (one pane full-screen + tab strip) is the default surface; chat
+// bubbles are an alternate view the Chat/Terminal button switches to, not the default.
+let phoneShowChat = false;
 let machines: Machine[] = [];
 const status = new Map<string, MachineStatus>();
 const snaps = new Map<string, Snapshot>();
@@ -66,24 +80,42 @@ function fileToBase64(f: File): Promise<string> {
   });
 }
 
-const chat = new ChatView({
-  send: sendChatText,
-  // Only reaches a peer paired under session "herdr-app" (crates/wooloo-core/src/discover.rs); a
-  // standalone herdr.exe session has no file-transfer method and rejects this outright. No multimodal
-  // primitive exists either way (docs/android-sync.md §10): the path is sent as an ordinary text message.
-  attach: (pid, f) => {
-    if (!selMachine) return;
-    const mid = selMachine;
-    fileToBase64(f)
-      .then((b64) => api.sendAttachment(mid, f.name, b64))
-      .then((path) => sendChatText(pid, path))
-      .catch((e) => { console.warn("attachment upload failed", e); toast(`Couldn't send ${f.name}: ${e}`); });
-  },
-});
+/** Uploads `f` to the peer and types the path it was written at into `pid`, as an ordinary message (no
+ *  multimodal primitive exists in either protocol -- docs/android-sync.md §10). Shared by the chat view and
+ *  the phone terminal view's own composer: both just type-and-submit into whichever pane is focused. Only
+ *  reaches a peer paired under session "herdr-app" (crates/wooloo-core/src/discover.rs); a standalone
+ *  herdr.exe session has no file-transfer method and rejects this outright. */
+function attachFile(pid: string, f: File) {
+  if (!selMachine) return;
+  const mid = selMachine;
+  fileToBase64(f)
+    .then((b64) => api.sendAttachment(mid, f.name, b64))
+    .then((path) => sendChatText(pid, path))
+    .catch((e) => { console.warn("attachment upload failed", e); toast(`Couldn't send ${f.name}: ${e}`); });
+}
+
+const chat = new ChatView({ send: sendChatText, attach: attachFile });
 workEl.appendChild(chat.el);
+
+const paneComposer = new Composer({
+  send: (text) => { if (focusedPane) sendChatText(focusedPane, text); },
+  attach: (f) => { if (focusedPane) attachFile(focusedPane, f); },
+}, "Type a command");
+paneComposeWrap.appendChild(paneComposer.el);
 
 const fire = (p: Promise<unknown>) => { p.catch((e) => console.warn("backend call failed", e)); }; // never block on dead machines
 const skey = (m: string, t: string) => `${m}|${t}`;
+
+/** Switches between the phone overview (#rail) and a drilled-into Space (#main), and shows/hides the back
+ *  button. A no-op outside phone mode (phoneMode() false): both stay visible, as on desktop. */
+function applyPhoneNav() {
+  const inSpace = phoneMode() && phoneView === "space" && !!selSpace;
+  document.body.classList.toggle("phone-space", inSpace);
+  phoneBackBtn.hidden = !inSpace;
+}
+phoneBackBtn.addEventListener("click", () => { phoneView = "overview"; applyPhoneNav(); });
+chatToggleBtn.addEventListener("click", () => { phoneShowChat = !phoneShowChat; renderMain(); });
+window.addEventListener("resize", applyPhoneNav);
 
 function failureBox(m: Machine, st: MachineStatus | undefined, fv: FailureView): HTMLElement {
   const box = document.createElement("div"); box.className = "fail";
@@ -156,7 +188,7 @@ function renderRail() {
     row.querySelector('[data-a="rm"]')!.addEventListener("click", () => {
       fire(api.removeMachine(m.id));
       machines = machines.filter((x) => x.id !== m.id); snaps.delete(m.id); status.delete(m.id);
-      if (selMachine === m.id) { selMachine = selSpace = selTab = null; renderMain(); }
+      if (selMachine === m.id) { selMachine = selSpace = selTab = null; phoneView = "overview"; renderMain(); applyPhoneNav(); }
       renderRail();
     });
     machinesEl.appendChild(row);
@@ -191,8 +223,9 @@ function renderRail() {
         s.innerHTML = `<span class="name">${esc(w.label)}</span>${pres ? `<span class="presence" title="${esc(pres)}">${esc(pres)}</span>` : ""}${w.agent_state ? `<span class="agent" title="agent ${esc(w.agent_state)}">&#9679;</span>` : ""}`;
         s.addEventListener("click", () => {
           selMachine = m.id; selSpace = w.id; selTab = w.tabs[0]?.id ?? null; focusedPane = null;
+          if (phoneMode()) { phoneView = "space"; phoneShowChat = false; }
           fire(api.openSpace(m.id, w.id));
-          renderRail(); renderMain(); reportViewport();
+          renderRail(); renderMain(); applyPhoneNav(); reportViewport();
         });
         wireSpaceRow(s, m.id, w, g.spaces);
         machinesEl.appendChild(s);
@@ -378,6 +411,8 @@ function renderMain() {
     nb.addEventListener("click", () => { notesOpen = !notesOpen; renderMain(); reportViewport(); });
     tabsEl.appendChild(nb);
   }
+  chatToggleBtn.hidden = !(phoneMode() && !!ws);
+  chatToggleBtn.textContent = phoneShowChat ? "Terminal" : "Chat";
   renderNotes();
   renderPanes();
 }
@@ -394,10 +429,36 @@ function paneStatus(mid: string, tabId: string, paneId: string): string | undefi
   return undefined;
 }
 
+/** Phone: the tab strip switches Tabs; a multi-pane Tab (commander/second-commander split) also needs a way
+ *  to pick which pane is shown full-screen (desktop shows them all at once in the grid, so no switcher there).
+ *  Called from renderPanes() on every surface frame (live pane ids, the same source ChatView's own pane list
+ *  uses -- a Tab's static `panes` metadata doesn't reliably match the live split), so it only rebuilds the
+ *  DOM when the id set actually changes and just restyles "active" otherwise. */
+let paneSwitchIds: string[] = [];
+function renderPaneSwitch(ids: string[]) {
+  if (ids.length === paneSwitchIds.length && ids.every((id, i) => id === paneSwitchIds[i])) {
+    paneSwitchEl.querySelectorAll(".pane-switch").forEach((el, i) => el.classList.toggle("active", ids[i] === focusedPane));
+    return;
+  }
+  paneSwitchIds = ids.slice();
+  paneSwitchEl.replaceChildren();
+  paneSwitchEl.hidden = ids.length <= 1;
+  ids.forEach((id, i) => {
+    const b = document.createElement("div");
+    b.className = "tab pane-switch" + (id === focusedPane ? " active" : "");
+    b.textContent = i === 0 ? "Commander" : i === 1 ? "2nd commander" : `Pane ${i + 1}`;
+    b.addEventListener("click", () => { setFocus(id); renderPanes(); });
+    paneSwitchEl.appendChild(b);
+  });
+}
+
 function renderPanes() {
   const ev = selMachine && selTab ? surfaces.get(skey(selMachine, selTab)) : undefined;
-  if (mobileChat() && ev && selMachine && selTab) {
+  const showChat = phoneMode() && phoneShowChat;
+  if (showChat && ev && selMachine && selTab) {
     panesEl.style.display = "none";
+    paneComposeWrap.hidden = true;
+    renderPaneSwitch([]);
     chat.setPanes(ev.panes.map((p) => p.pane_id));
     chat.update(ev, (pid) => paneStatus(selMachine!, selTab!, pid));
     chat.show();
@@ -405,6 +466,7 @@ function renderPanes() {
     return;
   }
   chat.hide();
+  renderPaneSwitch(phoneMode() && ev ? ev.panes.map((p) => p.pane_id) : []);
   panesEl.style.display = "";
   const ph = $("placeholder");
   ph.style.display = ev ? "none" : "grid";
@@ -427,10 +489,16 @@ function renderPanes() {
         views.set(pid, v);
       }
       if (v.el.parentElement !== panesEl) panesEl.appendChild(v.el);
-      v.setFocused(p.pane_id === focusedPane);
+      const isFocused = p.pane_id === focusedPane;
+      v.setFocused(isFocused);
       v.update(p, totalCols, totalRows);
+      // Phone: one pane full-screen at a time (the user picks which via the tab strip / pane-switch chips, not
+      // a shrunken multi-pane grid); desktop keeps the grid untouched, this is a no-op there.
+      v.el.classList.toggle("phone-focused", phoneMode() && isFocused);
+      v.el.style.display = phoneMode() && !isFocused ? "none" : "";
     }
   }
+  paneComposeWrap.hidden = !(phoneMode() && !!focusedPane);
   for (const [id, v] of views) if (!live.has(id)) { v.destroy(); views.delete(id); }
 }
 

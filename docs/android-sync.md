@@ -406,6 +406,20 @@ step 1 (transport-layer scoping) was already underway:
    how Mac wooloo already presents itself.
 5. **RAM near-nothing.** Lightweight companion, not a heavy client.
 
+**Revised again (2026-12-03): terminal-first, chat secondary.** Point 2
+above is superseded after a round of explicit UI/functionality questions
+with the user, once attachments and scrollback (§8) made the full terminal
+genuinely usable on a phone. The phone's primary surfaces are now full
+terminal control (`PaneView`'s own canvas renderer, not a text-only chat
+transcript) and Space/task management — a quick-glance overview, not just
+messaging. Chat-bubble mode (this section's original design) is kept as a
+secondary view, reachable by a Chat/Terminal toggle button, for when
+bubble-style history reads better than raw terminal output; it is not the
+default. See §11 for the navigation shape this produced. Points 1
+(no agent on the phone), 4 (Herdr's own look) and 5 (RAM near-nothing,
+unaffected — the terminal view already existed on desktop; nothing new
+here is heavier) still hold.
+
 `EmbeddedSshTransport` (§3) is unaffected — it's UI-agnostic byte-stream
 plumbing and was correctly **not** paused for this. What changes is what
 consumes its stream. This section is the technical reality-check on that,
@@ -525,3 +539,62 @@ not an addition to it.
 written chat-UI or attachment code against this. `EmbeddedSshTransport`
 step 2 (the byte-stream plumbing) proceeds in parallel, since it doesn't
 depend on how the UI consumes the stream.
+
+## 11. Drill-down navigation (2026-12-03)
+
+Supersedes this section's own "Scope implication" above and §10's original
+chat-only design (see the "Revised again" note in §10): the phone frontend
+*does* reuse the desktop's canvas cell-grid renderer (`PaneView`,
+`terminal.ts`) after all — a CSS-only override (`.phone-focused`, scoped to
+the phone media query, a no-op on desktop), not a port or a rewrite.
+
+- **`#rail` is the overview** (quick glance): the existing machine/Space
+  list, unchanged, now shown full-screen on phone instead of squeezed above
+  a permanently-stacked `#main`. Tapping a Space drills into `#main`,
+  full-screen, toggled purely by a `phoneView: "overview" | "space"` JS
+  state and a `body.phone-space` CSS class — `applyPhoneNav()` in
+  `main.ts`. A real last-output text snippet per Space was considered and
+  explicitly dropped: the synced `Snapshot`/`Workspace` data (labels,
+  `agent_state`, presence) never includes pane text for a Space that isn't
+  currently open, and getting real preview text would need a new backend
+  capability (subscribing to many Spaces' surfaces at once just for a
+  preview), out of scope for this UI pass. The overview shows exactly what
+  is genuinely known without opening each Space.
+- **One pane full-screen + tab strip**: desktop's multi-pane grid math
+  (`PaneView.update`'s percentage positioning) is untouched; on phone,
+  `renderPanes()` additionally toggles a `.phone-focused` class onto the
+  one view matching `focusedPane` (CSS forces it to 100%/100%) and
+  `display:none`s the rest. A back button (`#phone-back`) sits in a new
+  `#tabbar` wrapper so it survives `#tabs`' own `replaceChildren()` re-render.
+- **Pane switcher for multi-pane tabs** (`#pane-switch`, "Commander" / "2nd
+  commander" / "Pane N"): the tab strip switches *Tabs*; a Tab with more
+  than one live pane (the common commander/second-commander split) needs a
+  second, separate way to pick which pane is shown full-screen. Sourced
+  from the live surface event's own pane list (`surfaces.get(...)`.panes),
+  the same source `ChatView.setPanes` already used correctly — a first
+  attempt read the Tab's *static* `panes` metadata instead and silently
+  never showed the switcher, because that list didn't reliably match the
+  live split. Rebuilds its DOM only when the live pane-id set changes, not
+  on every surface frame (same `setPanes`-style early-exit as chat).
+- **Minimal, paste-based text input**: a new `Composer` (`src/compose.ts`)
+  extracted from `ChatView`'s own compose bar (text input + camera/photo/
+  file attach, unchanged behavior) so both the chat view and a persistent
+  `#pane-compose-wrap` bar under the full-screen terminal can use the exact
+  same widget — typing is still paste + Enter into the focused pane
+  (`sendChatText`), never a per-keystroke wire-key input box or an
+  on-screen Ctrl/Tab/Esc row.
+- **Chat is a secondary view**, not the phone default: a Chat/Terminal
+  toggle button (`#chat-toggle-btn`) flips `phoneShowChat`; `renderPanes()`
+  branches on it the same way it always branched on `mobileChat()`, just
+  renamed (`phoneMode()`) and no longer unconditional.
+
+Verified live on the real paired Pixel (not just unit tests): drill-down,
+back navigation, the pane switcher actually switching between two real
+live panes with different content, and the persistent composer, all
+against a real multi-pane Space with live agent output. One real
+pre-existing-environment gotcha hit during this pass, not a code bug:
+repeated reinstall/relaunch cycles during testing left stale duplicate
+`sshd-session.exe` processes (6 instead of the expected steady-state count)
+whose surface stream had gone quiet; a client-side force-stop + relaunch
+(`adb shell am force-stop app.wooloo.win`) cleared it immediately, same fix
+as the identical issue hit during the attachment work in §8.
