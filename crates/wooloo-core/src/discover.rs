@@ -105,12 +105,38 @@ pub fn pairing_session(entries: &[SessionEntry]) -> String {
     }
 }
 
-/// Detects the live local session for pairing: `herdr session list --json`, else the pipe names.
+/// Detects the live local session for pairing: `"herdr-app"` (the magic session name
+/// `peer-dispatch.ps1` routes to the herdr-core/hc.exe adapters, resources/herdr_compat.py and
+/// herdr_client.py) when that's actually running -- it is a strict superset of a standalone `herdr.exe`
+/// session (same live terminal control, plus attachments and real Space visibility) -- else `herdr
+/// session list --json`, else the pipe names.
 pub async fn detect_pairing_session() -> String {
+    if herdr_app_live().await {
+        return "herdr-app".to_string();
+    }
     match run_session_list().await {
         Some(e) => pairing_session(&e),
         None => pairing_session(&sessions_from_pipes(&list_herdr_pipes())),
     }
+}
+
+/// Whether herdr-core (`hc.exe`, backing the herdr-app GUI) is installed and actually running right now.
+/// `hc server status` succeeds only when its daemon is up; a missing binary or a dead daemon both mean
+/// no -- never guessed from the binary's mere presence on disk.
+pub async fn herdr_app_live() -> bool {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else { return false };
+    let hc = std::path::PathBuf::from(home).join("AppData/Local/Programs/herdr-core/hc.exe");
+    if !hc.is_file() {
+        return false;
+    }
+    let mut c = tokio::process::Command::new(&hc);
+    c.args(["server", "status"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    matches!(tokio::time::timeout(Duration::from_secs(3), c.status()).await, Ok(Ok(s)) if s.success())
 }
 
 /// Failure text for an ambiguous choice.
@@ -234,5 +260,14 @@ mod tests {
         ];
         assert_eq!(sessions_from_pipes(&p), vec![e("default", true, true), e("work", false, true)]);
         assert_eq!(decide(&sessions_from_pipes(&p[2..4])), Decision::Use(Some("work".into())));
+    }
+
+    /// Manual check against the real hc.exe on a dev machine that has herdr-core installed; `cargo test
+    /// -p wooloo-core -- --ignored herdr_app_live_on_this_machine`.
+    #[tokio::test]
+    #[ignore]
+    async fn herdr_app_live_on_this_machine() {
+        println!("herdr_app_live: {}", herdr_app_live().await);
+        println!("detect_pairing_session: {}", detect_pairing_session().await);
     }
 }

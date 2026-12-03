@@ -120,6 +120,7 @@ class Observer:
         self.lock = threading.Lock()
         self.last_use = time.time(); self.last_start = 0; self.last_size_check = 0
         self.size = (81, 49)
+        self.scroll_off = 0  # lines back into scr.history the client has scrolled; 0 = live, following the bottom
         self.start()
 
     def term_size(self):
@@ -220,17 +221,29 @@ def pane_cells(tid, w, rows, inner_w):
     if o is not None and o.ready:
         with o.lock:
             scr = o.scr
-            off = max(0, scr.rows - rows)
+            so = max(0, min(o.scroll_off, len(scr.history)))
+            # so=0: exactly the old behavior (bottom `rows` of the live grid). so>0: the window slides
+            # back into history by `so` lines, built fresh each time rather than kept pre-combined.
+            if so:
+                combined = scr.history + scr.grid
+                end = len(combined) - so
+                start = max(0, end - rows)
+                window = combined[start:end]
+            else:
+                off = max(0, scr.rows - rows)
+                window = scr.grid[off:off + min(rows, scr.rows)]
             out = []
-            for y in range(min(rows, scr.rows)):
-                row = scr.grid[off + y]
+            for row in window:
                 line = row[:inner_w]
                 if line and line[-1][4] == 0 and len(line) == inner_w and len(row) > inner_w and row[inner_w][4] == 1:
                     line = line[:-1] + [(" ", 0, 0, 0, 0)]
                 out.append(line)
+            while len(out) < rows: out.append([(" ", 0, 0, 0, 0)] * inner_w)
             cur = None
-            if scr.cursor_visible and 0 <= scr.y - off < rows and scr.x < inner_w:
-                cur = (scr.x, scr.y - off)
+            if not so:
+                off = max(0, scr.rows - rows)
+                if scr.cursor_visible and 0 <= scr.y - off < rows and scr.x < inner_w:
+                    cur = (scr.x, scr.y - off)
         return out, cur
     lines = read_screen(tid, rows)
     return [[(ch if ch.isprintable() and ch else " ", 0, 0, 0, 0) for ch in line[:inner_w]] for line in lines], None
@@ -344,6 +357,7 @@ def live_pty(tid):
 def send_text(tid, txt, paste):
     o = live_pty(tid)
     if o is None: return False
+    o.scroll_off = 0  # typing jumps back to the live view, like a real terminal
     body = txt.replace("\r\n", "\n").replace("\n", "\r")
     data = body.encode("utf-8")
     if paste and getattr(o.scr, "bracketed", False): data = b"\x1b[200~" + data + b"\x1b[201~"
@@ -353,6 +367,7 @@ def send_text(tid, txt, paste):
 def send_key(tid, name, mods):
     o = live_pty(tid)
     if o is None: return False
+    o.scroll_off = 0  # typing jumps back to the live view, like a real terminal
     app = bool(getattr(o.scr, "app_cursor", False))
     m = 1 + (1 if mods & 1 else 0) + (2 if mods & 4 else 0) + (4 if mods & 2 else 0)
     if name == "shift+tab":
@@ -398,6 +413,14 @@ def handle_input(r):
         if send_text(pane, txt, kind == 3): return
         keys = chars_to_keys(txt)
         for i in range(0, len(keys), 64): kq(pane, keys[i:i + 64])
+    elif kind == 2:                                  # wheel: dir(4 up/5 down), 0, col, row, 2 raw bytes, lines
+        direction = r.number(); r.number(); r.number(); r.number(); r.i += 2; lines = r.number()
+        o = OBS.get(pane)
+        if o is not None:
+            with o.lock:
+                cap = len(o.scr.history)
+            o.scroll_off = max(0, min(o.scroll_off + (lines if direction == 4 else -lines), cap))
+            DIRTY.set()
     elif kind == 0:                                  # key
         code = r.number(); ch = None
         if code == 15:

@@ -288,32 +288,71 @@ right now.
   desktop's existing HTML5 DnD is untouched; a long-press (350 ms, &lt;10px
   of movement) starts the drag and acquires pointer capture, so an ordinary
   scroll gesture is never hijacked.
-
-**Investigated, corrected scope, not yet buildable as originally planned:**
-- **Attachments (camera/photo/file) are still UI-only.** The §10 plan below
-  ("use `wooloo.drop` as-is") turned out to be wrong when checked against a
-  *real* paired PC, not just the bundled Python fallback: `wooloo.drop` is
-  a method `resources/herdr_compat.py` implements, and that file is only
-  the fallback peer-dispatch responder copied to a peer that has no real
-  `herdr.exe` installed. A peer actually running real Herdr answers over
-  its real `Channel::Api` protocol, whose full method list (confirmed live,
-  2026-12-03: `ping`, `session.snapshot`, `workspace.*`, `tab.*`, `agent.*`,
-  `pane.*`, …) has no `wooloo.drop` and no attachment/upload method of any
-  kind — matching this doc's own §10 research that Channel::Api has zero
-  image/attach/media hits. A `send_attachment` command was built and tested
-  against this exact real PC, confirmed to fail with "unknown variant
-  `wooloo.drop`", then reverted rather than ship something that only works
-  against the fallback responder. The real mechanism, per §10's own
-  research, is `terminal.put` over `hc` (herdr-core)'s own protocol — a
-  different binary and a different connection entirely from anything
-  wooloo-win currently opens. Wiring that up is a real, separate piece of
-  transport work (a new connection type, not a new method call on the
-  existing one), not something to fold into a "finish what's left" pass
-  without scoping it on its own.
-- **`~/.wooloo-drops` cleanup**: moot for now — `herdr_compat.py`'s `drop()`
-  does prune files older than a day on every upload, but since that
-  function is only the fallback responder's (not real Herdr's), this stays
-  untested in practice until attachments actually land against `terminal.put`.
+- **Attachments (camera/photo/file) now actually reach the peer, and
+  scrollback works through the same path** (found 2026-12-02/03, fixed
+  2026-12-03, corrected twice along the way — see below for the dead ends).
+  The final shape: `resources/herdr_compat.py`'s `wooloo.drop` (writes under
+  `~/.wooloo-drops`, 25 MB cap, day-old files pruned on every upload) and
+  `herdr_client.py`'s live terminal mirror are real, working code — but
+  `peer-dispatch.ps1` only routes to them when the paired session is
+  literally `"herdr-app"`; any other session name falls through to the
+  standalone `herdr.exe` server, which has no file-transfer method at all.
+  `crates/wooloo-core/src/discover.rs`'s `detect_pairing_session()` now
+  probes for a locally running herdr-core (`hc server status`) and prefers
+  `"herdr-app"` automatically whenever it's live — a strict superset of a
+  standalone session (same real terminal control, plus attachments) — so
+  every *future* pairing gets it with no manual config-editing, the way the
+  Mac's own PC-peer entry previously had to be hand-edited to get. The
+  phone was re-paired under this fix and both attachments (`send_attachment`
+  → `wooloo.drop`, confirmed by reading the file it wrote back) and scroll
+  (confirmed via the adapter's own log showing the wheel frame received)
+  were verified live against the real PC, not just unit-tested.
+  Along the way: `herdr_client.py`'s `handle_input` had no case at all for
+  wheel/scroll input (`kind == 2`, surface.rs's `input_wheel`) — silently
+  dropped — and `vt_mini.py`'s screen emulator kept no scrollback buffer
+  whatsoever, only the live viewport. Both fixed: `vt_mini.Screen` now keeps
+  up to 5000 lines of history (only for a full-height primary-screen scroll,
+  not alt-screen/TUI apps, matching real terminal scrollback conventions),
+  and `herdr_client.py` tracks a per-pane scroll offset that `pane_cells`
+  renders from, reset to the live view on any keypress (standard terminal
+  UX). This was needed either way, independent of the session-routing fix,
+  since switching *any* peer to `"herdr-app"` would otherwise have silently
+  broken scrolling that worked fine against a standalone `herdr.exe` peer.
+  This PC's own `machines.toml` entry for the Mac peer was deliberately
+  left at `session = "wooloo"` rather than switched too: whether the Mac
+  runs an equivalent herdr-core/hc daemon under the same convention
+  couldn't be confirmed from this side, and guessing wrong would have
+  risked breaking a currently-working connection. Same goes for the `hc.exe`
+  path probe itself (`%USERPROFILE%\AppData\Local\Programs\herdr-core\hc.exe`):
+  it's Windows-specific and simply returns false (safely, not incorrectly)
+  on a Mac with a different install layout, so the Mac's own future
+  pairings don't get this automatic upgrade until someone confirms its
+  install path and extends the probe.
+  **Dead ends worth remembering, so they aren't re-walked:** first assumed
+  `wooloo.drop` was reachable over the *existing* Channel::Api connection
+  as-is (wrong — real `herdr.exe`'s method list has no such method, found by
+  testing live against the real PC, not by reading source, since `herdr.exe`
+  itself is closed binary); then assumed the fix needed a whole new
+  transport (a different binary/connection) matching `terminal.put` over
+  `hc`'s own protocol (also wrong in the opposite direction — `hc put` is
+  a plain local subprocess call, no new wire protocol to build at all); the
+  actual gate was a one-line session-name string comparison in
+  `peer-dispatch.ps1`, already satisfied by this PC's herdr-core install.
+  A live test also turned up a confusing but ultimately unrelated
+  red herring: immediately after re-pairing, the phone showed the machine
+  "offline" and a `scroll` call silently never reached the peer, while
+  stale frames kept arriving — caused by 3 leftover SSH sessions from a
+  prior pairing attempt still alive and writing to the same shared
+  `client.log`. A clean restart of the phone app (closing its SSH
+  connections client-side; killing the server-side `sshd-session.exe`
+  processes directly needs elevation this account doesn't have) resolved
+  it immediately and every subsequent test passed. Opening three SSH
+  sessions per paired machine (one per `Channel`/dispatch verb) turned out
+  to be the normal shape, not a leak; the dead end was mistaking "offline" +
+  stale frames for a code bug instead of leftover processes from testing.
+- **`~/.wooloo-drops` cleanup**: no longer theoretical — `herdr_compat.py`'s
+  `drop()` genuinely prunes files older than a day on every upload, and
+  this is now the real, reachable path (see above), not a fallback-only one.
 - **Elevated-script ACL over-grant on a non-admin user's own file** (found
   2026-12-02, not yet fixed): both the add script and the revoke script
   always run `icacls /inheritance:r /grant SYSTEM /grant Administrators`
@@ -440,33 +479,24 @@ then a text message naming the path, with the agent CLI (Claude Code,
 Codex, …) opening it itself — multimodal-in-practice depends on the agent,
 not on anything Herdr guarantees.
 
-**Decided (2026-12-02), corrected (2026-12-03): `wooloo.drop` is NOT
-reachable from wooloo-win's existing protocol path against a real peer.**
-The original call below assumed `resources/herdr_compat.py`'s `wooloo.drop`
-(~lines 110–136) was wooloo-win's own Channel::Api method, reachable the
-same way every other call here is. It isn't: that file is only the
-fallback peer-dispatch responder copied to a peer with no real `herdr.exe`
-installed. Built and tested live against a real paired PC (2026-12-03): the
-real Channel::Api server rejects `wooloo.drop` outright ("unknown
-variant"), because its real method list has no attachment/upload method at
-all. See §8 for the corrected status. The actual mechanism is still
-`terminal.put` over `hc`'s own protocol, as this section's own research
-already found — a new connection type is needed, not just a new method
-call on the connection wooloo-win already has open. The original
-reasoning is kept below for the record, but "use `wooloo.drop` as-is" did
-not hold up.
-
-~~**Decided (2026-12-02): no new SFTP/SCP transport needed; use `wooloo.drop`
-as-is.**~~ `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
-already has `wooloo.drop` (~lines 110–136): saves an uploaded file (≤25 MB)
-under `~/.wooloo-drops` and returns the path — the exact same pattern as
-`hc`'s own `terminal.put`, already built, already reachable from
-wooloo-win's existing protocol path. Chosen over exposing `terminal.put`
-instead: tying file lifetime to the terminal is a nice-in-theory benefit,
-but nothing says it's actually needed — not worth building a new shim
-exposure for a speculative gain. The SFTP-over-EmbeddedSshTransport idea
-floated earlier is dropped entirely; it was the right call before this was
-found, not needed now.
+**Decided (2026-12-02), corrected twice, settled (2026-12-03): `wooloo.drop`
+as-is — but only once the peer is paired under session `"herdr-app"`.**
+`resources/herdr_compat.py`'s `wooloo.drop` (~lines 110–136) is real,
+working code, but it is never wooloo-win's own Channel::Api method the way
+every other call here is: `peer-dispatch.ps1` only routes a request to it
+(and to `herdr_client.py`'s live-terminal adapter) when the paired session
+is literally `"herdr-app"`; any other session name reaches the standalone
+`herdr.exe` server instead, whose own method list has no attachment/upload
+method at all (confirmed live against a real peer: "unknown variant
+`wooloo.drop`"). The fix was not new transport work — `hc put`/`terminal.put`
+turned out to be a plain local subprocess call `herdr_compat.py` already
+wraps, not a separate wire protocol — it was making sure the peer is
+actually paired under that session name. `crates/wooloo-core/src/discover.rs`
+now auto-prefers `"herdr-app"` at pairing time whenever herdr-core is
+running locally, so this just works for every future pairing. See §8 for
+the full story, the scrollback gap this surfaced, and the live
+verification (attachment confirmed by reading the file back; scroll
+confirmed via the adapter's own log).
 
 (`~/.wooloo-drops` cleanup is tracked in §8.)
 

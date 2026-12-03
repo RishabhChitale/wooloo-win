@@ -157,6 +157,25 @@ fn scroll(app: State<App>, machine_id: String, pane_id: String, lines: i32) -> R
     Ok(())
 }
 
+/// Uploads a file to a machine over its own one-shot `Api` connection (as `sync_now` does for sync,
+/// rather than the persistent per-machine connection, which doesn't expose ad-hoc calls). Only reaches
+/// a peer whose paired session is "herdr-app" (crates/wooloo-core/src/discover.rs); a standalone
+/// herdr.exe session has no file-transfer method and rejects this outright. The peer's `wooloo.drop`
+/// handler (resources/herdr_compat.py) writes it under `~/.wooloo-drops` and returns the path; the
+/// caller still has to send a message naming that path (no multimodal primitive exists otherwise).
+#[tauri::command(rename_all = "snake_case")]
+async fn send_attachment(app: State<'_, App>, machine_id: String, name: String, data_base64: String) -> Res<String> {
+    let m = { app.file.lock().unwrap().get(&machine_id).cloned().ok_or_else(|| format!("unknown machine {machine_id}"))? };
+    let transport = wooloo_core::transport::for_machine(&m).map_err(s)?;
+    let stream = tokio::time::timeout(transport.connect_timeout(), transport.connect(wooloo_core::transport::Channel::Api))
+        .await
+        .map_err(|_| "drop: connect timed out".to_string())?
+        .map_err(s)?;
+    let mut api = wooloo_core::api::ApiClient::new(stream);
+    let r = api.call("wooloo.drop", serde_json::json!({"name": name, "data": data_base64})).await.map_err(s)?;
+    r.get("path").and_then(serde_json::Value::as_str).map(str::to_string).ok_or_else(|| "drop: no path in the peer's response".to_string())
+}
+
 /// True if `herdr status server` output reports a running server (`status: running`; "not running" is not).
 fn status_says_running(out: &str) -> bool {
     out.lines().any(|l| {
@@ -364,7 +383,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_machines, add_machine, remove_machine, set_machine_session, reconnect_machine, open_space, select_tab,
-            focus_pane, send_key, send_paste, resize_viewport, scroll, start_local_herdr,
+            focus_pane, send_key, send_paste, resize_viewport, scroll, send_attachment, start_local_herdr,
             pair::pair_defaults, pair::pair_local_info, pair::pair_review, pair::pair_accept,
             pair::pair_local_client_info, pair::list_paired_clients, pair::remove_paired_client, pair::forget_paired_client,
             sync::set_space_meta, sync::get_meta, sync::sync_now, sync::sync_status,

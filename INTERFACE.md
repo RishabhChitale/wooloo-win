@@ -22,6 +22,7 @@ Layout (monorepo, git root ~/Claude/wooloo-win):
 - send_paste(machine_id, pane_id, text)
 - resize_viewport(machine_id, cols, rows)
 - scroll(machine_id, pane_id, lines)
+- send_attachment(machine_id, name, data_base64) -> string   // uploads a file to the peer's `wooloo.drop` (resources/herdr_compat.py; writes under ~/.wooloo-drops, 25 MB cap, day-old files pruned on every upload) over a one-shot Api connection; returns the path the peer wrote it at. Only reaches a peer paired under session "herdr-app" (crates/wooloo-core/src/discover.rs, auto-picked whenever herdr-core is running locally) -- a standalone herdr.exe session has no file-transfer method and rejects this outright. No multimodal primitive exists in either protocol (docs/android-sync.md §10): the caller still has to send that path as an ordinary text message.
 - set_space_meta({machineId, herdrId, fields, uuid?}) -> Space   // ONE object arg, camelCase keys. fields: name, category, color, order, notes, pinned_tabs, deleted (allow-listed only). Returns the full merged Space record (see get_meta) with per-field hlc so the UI updates without a refetch. Emits meta-changed.
 - get_meta() -> {node, spaces:[Space]}
   Space = {uuid, host, herdr_id, name, category, color, order, notes, pinned_tabs, deleted:boolean, hlc:{<field>:{wall,counter}}}  (hlc per field, incl. `deleted`)

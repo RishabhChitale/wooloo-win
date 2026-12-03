@@ -21,6 +21,9 @@ export interface Api {
   sendPaste(machineId: string, paneId: string, text: string): Promise<void>;
   resizeViewport(machineId: string, cols: number, rows: number): Promise<void>;
   scroll(machineId: string, paneId: string, lines: number): Promise<void>;
+  /** Uploads a file to the machine's `~/.wooloo-drops`; resolves to the path the peer wrote it at. Only
+   * reaches a peer paired under session "herdr-app" -- a standalone herdr.exe session rejects it. */
+  sendAttachment(machineId: string, name: string, dataBase64: string): Promise<string>;
   // Synced context, exactly as in INTERFACE.md.
   getMeta(): Promise<MetaReplica>;
   setSpaceMeta(a: SetSpaceMetaArgs): Promise<SpaceMeta>;
@@ -65,6 +68,7 @@ async function createTauriApi(): Promise<Api> {
     sendPaste: (machineId, paneId, text) => invoke("send_paste", { machineId, paneId, text }),
     resizeViewport: (machineId, cols, rows) => invoke("resize_viewport", { machineId, cols, rows }),
     scroll: (machineId, paneId, lines) => invoke("scroll", { machineId, paneId, lines }),
+    sendAttachment: (machineId, name, dataBase64) => invoke("send_attachment", { machineId, name, dataBase64 }),
     getMeta: async () => snakeKeys(await invoke("get_meta")) as MetaReplica,
     // INTERFACE.md: set_space_meta takes ONE object {machineId, herdrId, fields, uuid?} and returns the merged Space.
     setSpaceMeta: async (a) => snakeKeys(await invoke("set_space_meta", { machineId: a.machineId, herdrId: a.herdrId, fields: a.fields, uuid: a.uuid })) as SpaceMeta,
@@ -268,6 +272,7 @@ export function createMockApi(): Api {
     sendPaste: async (mid, pane, text) => { typed[pane] = (typed[pane] ?? "") + text.replace(/\r?\n/g, " "); const tab = current.get(mid); if (tab) emitSurface(mid, tab); },
     resizeViewport: async (mid, cols, rows) => { viewport.cols = cols; viewport.rows = rows; const tab = current.get(mid); if (tab) emitSurface(mid, tab); },
     scroll: async (mid, pane, lines) => { scrollOff[pane] = Math.max(0, (scrollOff[pane] ?? 0) + lines); const tab = current.get(mid); if (tab) emitSurface(mid, tab); },
+    sendAttachment: async (_mid, name) => `~/.wooloo-drops/${name}`,
     getMeta: async () => ({ node: NODE, spaces: metas.map((m) => ({ ...m })) }),
     setSpaceMeta: async ({ machineId, herdrId, fields, uuid: u }) => {
       const m = metas.find((x) => (u ? x.uuid === u : x.host === hostOf(machineId) && x.herdr_id === herdrId));

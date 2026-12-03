@@ -9,6 +9,7 @@ import codecs
 import unicodedata
 
 BOLD, DIM, ITALIC, UNDER, REVERSE, HIDDEN, STRIKE = 1, 2, 4, 8, 64, 128, 256
+HISTORY_CAP = 5000  # scrollback lines kept per pane; real terminals cap similarly
 
 
 def char_width(ch):
@@ -36,6 +37,7 @@ class Screen:
 
     def reset(self):
         self.grid = self.new_grid()
+        self.history = []  # lines scrolled off the top of the PRIMARY screen only, oldest first
         self.alt = None
         self.x = self.y = 0
         self.pending = False
@@ -57,6 +59,8 @@ class Screen:
             old = self.grid[y] if y < len(self.grid) else None
             row = [old[x] if old and x < len(old) else self.blank() for x in range(cols)]
             grid.append(row)
+        if cols != self.cols:
+            self.history = [[old[x] if x < len(old) else self.blank() for x in range(cols)] for old in self.history]
         self.cols, self.rows, self.grid = cols, rows, grid
         self.alt = None
         self.x, self.y = min(self.x, cols - 1), min(self.y, rows - 1)
@@ -195,9 +199,15 @@ class Screen:
 
     def scroll_up(self, n):
         n = max(1, min(n, self.bottom - self.top + 1))
+        # Only a full-height scroll region pushes a line out of view for good (the common case: plain
+        # output growing the screen); a narrower scroll region (rare) just reshuffles lines in place.
+        keep_history = self.alt is None and self.top == 0
         for _ in range(n):
+            if keep_history: self.history.append(self.grid[self.top])
             del self.grid[self.top]
             self.grid.insert(self.bottom, [self.erase_cell() for _ in range(self.cols)])
+        if keep_history and len(self.history) > HISTORY_CAP:
+            del self.history[:len(self.history) - HISTORY_CAP]
 
     def scroll_down(self, n):
         n = max(1, min(n, self.bottom - self.top + 1))

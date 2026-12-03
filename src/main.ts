@@ -56,12 +56,29 @@ function sendChatText(pid: string, text: string) {
     .catch((e) => { console.warn("chat send failed", e); toast(`Couldn't send: ${e}`); });
 }
 
+/** data: URL -> bare base64 (the part after the comma); FileReader's own encoding. */
+function fileToBase64(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve((r.result as string).split(",", 2)[1] ?? "");
+    r.onerror = () => reject(r.error ?? new Error("file read failed"));
+    r.readAsDataURL(f);
+  });
+}
+
 const chat = new ChatView({
   send: sendChatText,
-  // `wooloo.drop` (resources/herdr_compat.py) is only the fallback Python peer's method, not the real herdr.exe
-  // server's Channel::Api protocol (confirmed live: a real peer rejects it as an unknown method). Needs a
-  // connection to herdr-core's own `terminal.put` instead -- a different binary/protocol, not yet wired up.
-  attach: () => toast("Attachments aren't wired up to Herdr's transport yet."),
+  // Only reaches a peer paired under session "herdr-app" (crates/wooloo-core/src/discover.rs); a
+  // standalone herdr.exe session has no file-transfer method and rejects this outright. No multimodal
+  // primitive exists either way (docs/android-sync.md §10): the path is sent as an ordinary text message.
+  attach: (pid, f) => {
+    if (!selMachine) return;
+    const mid = selMachine;
+    fileToBase64(f)
+      .then((b64) => api.sendAttachment(mid, f.name, b64))
+      .then((path) => sendChatText(pid, path))
+      .catch((e) => { console.warn("attachment upload failed", e); toast(`Couldn't send ${f.name}: ${e}`); });
+  },
 });
 workEl.appendChild(chat.el);
 
