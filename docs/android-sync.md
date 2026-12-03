@@ -644,24 +644,49 @@ own view of the same tab, are never resized or otherwise touched.
 that fits, hard-split only when a token alone exceeds the width, dropped
 trailing padding, contiguous segment offsets).
 
-**Scrollback: investigated, not a wooloo-win bug, open question for the
-user.** Touch scrollback (`onTouchStart`/`onTouchMove`/`onTouchEnd` plus
-`touch-action: none` so the browser doesn't claim the gesture first) does
-correctly reach the server: a test swipe produces real `tag=13` scroll
-frames in `~/.local/share/wooloo-peer/client.log`. But the on-screen
-content never visibly changes after. Tracing `Command::Scroll` down
-through `crates/wooloo-core/src/manager.rs` (`Command::Scroll { pane_id,
-lines } => ... surface::input_wheel(...)`) shows why: a scroll request is
-forwarded as a **synthetic terminal mouse-wheel event to the remote PTY's
-own application**, not a client-side scrollback buffer — there is no
-`history`/`scrollback` field anywhere in `PaneSurface` (`src/types.ts`);
-`rows_data` is only ever the current visible screen, same as desktop's own
-`onWheel`, which goes through the identical `Command::Scroll` path. So
-whether a swipe (or a desktop wheel scroll) does anything visible depends
-entirely on whether the specific CLI/TUI running in that pane handles
-mouse-wheel scrollback itself — not something client-side pane code
-controls. Still open: does desktop mouse-wheel scrolling currently show
-anything in this same kind of pane? That answer decides whether this is a
-reproducible phone-specific bug worth digging into further, or a
-pre-existing protocol-level limitation (no client-side scrollback exists
-to fall back to) that would need a real new feature, not a fix, to resolve.
+**Scrollback: root-caused and fixed (2026-12-03), in the peer script, not
+wooloo-win's Rust/TS.** `Command::Scroll` forwards a scroll as a synthetic
+terminal mouse-wheel event (`surface::input_wheel`, `crates/wooloo-core/
+src/manager.rs`) over the wire — this part was always correct, and
+`tag=13` scroll frames reliably reach the peer. On the PC side, session
+`herdr-app` answers via `resources/herdr_client.py`'s `Observer` class,
+which runs a real `vt_mini.Screen` VT emulator per pane and *does* have a
+genuine client-side `history` buffer (`scroll_off` slides a window back
+into `history + grid`, independent of whatever the remote CLI/TUI does
+with mouse-wheel input — Herdr's own desktop mouse-wheel scroll uses this
+same mechanism, not a PTY-level escape sequence). The bug: a freshly
+started Observer's `history` is always empty — it only accumulates lines
+that scroll off the top *while the Observer itself is alive*, so scrolling
+up on a pane nobody has observed yet (any pane, right after the phone
+reconnects — reconnecting tears down and recreates every Observer) showed
+nothing even though the terminal has real scrollback. Fixed by seeding
+`history` at Observer start from `hc read <t> --lines N --json` (herdr-core's
+own "screen + N lines of history above it" command, plain text/no color,
+confirmed by `hc read --help`), converted into the same cell-tuple rows
+`history` already uses, minus the screen-height tail (that part comes from
+the live feed instead). Best-effort: `hc read` occasionally returns exit 1
+when several Observers start at once (looks like resource contention
+spawning multiple `hc.exe` children together) — that pane's scrollback
+silently stays empty until the next reconnect, same as before this fix,
+not a regression. Verified live on-device: before the fix, swiping up on an
+idle pane produced byte-identical screenshots despite real `tag=13` frames
+arriving; after, genuinely older content (confirmed against the pane's own
+chat history) renders after a swipe.
+
+**Deployment gotcha hit while fixing this**: editing `resources/
+herdr_client.py` in the repo does *not* reach the live peer by itself.
+`refresh_dispatcher()` (`src-tauri/src/pair.rs`, called from `lib.rs`'s
+`.setup()`) re-copies the bundled resource files into the real config dir
+— `app.path().app_config_dir()`, which resolves to `%APPDATA%\app.wooloo.win\`
+on this machine (**not** `~/.local/share/wooloo-peer/`, which is where the
+peer script's own hardcoded `client.log` path happens to live — easy to
+confuse the two, since the log is the easiest thing to go looking at).
+Relaunching the desktop app alone wasn't enough to pick up a source edit
+either, because `target/debug/wooloo.exe`'s bundled resources are a
+build-time copy (`target/debug/resources/`), not a live link to the repo's
+`resources/` folder — a plain `cargo build`/`tauri dev` rebuild should
+refresh that copy going forward, but wasn't re-verified this session (the
+fix here was deployed with a direct file copy instead, to unblock
+testing). Also worth noting: Python's bytecode cache (`__pycache__`) next
+to the deployed script can go stale after an in-place edit independently
+of this — delete it after hand-deploying a change, same as was needed here.
