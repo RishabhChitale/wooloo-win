@@ -45,6 +45,7 @@ export class PaneView {
   private wheelAcc = 0;
   private touchY: number | null = null;
   private touchAcc = 0;
+  private wrapCols: number | null = null;
   focused = false;
 
   constructor(readonly paneId: string, private cb: PaneCallbacks) {
@@ -81,12 +82,42 @@ export class PaneView {
     this.draw();
   }
 
+  /** Phone, one pane full-screen: soft-wraps a logical row onto extra visual rows instead of clipping it when
+   *  it's wider than `cols` -- a client-side rendering choice only (the real pane, and whatever else is
+   *  viewing the same tab, e.g. the desktop, is never resized or otherwise touched by this). `null` (desktop's
+   *  default) renders exactly one visual row per logical row, same as before this existed. */
+  setWrapCols(cols: number | null) {
+    if (this.wrapCols === cols) return;
+    this.wrapCols = cols;
+    this.draw();
+  }
+
+  /** `cols` to actually render per visual row, and which visual row each logical row starts at (`vStart[y]`),
+   *  given the current wrap setting -- shared by draw() and cellAt() so a pointer position maps back to the
+   *  same logical cell draw() put there. Identity (`cols = s.cols`, `vStart[y] = y`) when wrapping is off. */
+  private wrapMap(): { cols: number; vStart: number[]; total: number } {
+    const s = this.surf;
+    if (!s) return { cols: 1, vStart: [], total: 0 };
+    const cols = this.wrapCols && this.wrapCols > 0 && this.wrapCols < s.cols ? this.wrapCols : s.cols;
+    const vStart: number[] = [];
+    let total = 0;
+    for (let y = 0; y < s.rows_data.length; y++) {
+      vStart.push(total);
+      total += Math.max(1, Math.ceil((s.rows_data[y]?.length || cols) / cols));
+    }
+    return { cols, vStart, total };
+  }
 
   private cellAt(e: MouseEvent): CellPos {
     const r = this.canvas.getBoundingClientRect();
     const { w, h } = measureCell();
     const s = this.surf;
-    const x = Math.floor((e.clientX - r.left) / w), y = Math.floor((e.clientY - r.top) / h);
+    const { cols, vStart, total } = this.wrapMap();
+    const vx = Math.floor((e.clientX - r.left) / w);
+    const visRow = Math.max(0, Math.min(total - 1, Math.floor((e.clientY - r.top) / h)));
+    let y = 0;
+    for (let i = vStart.length - 1; i >= 0; i--) { if (vStart[i] <= visRow) { y = i; break; } }
+    const x = Math.max(0, Math.min(cols - 1, vx)) + (visRow - vStart[y]) * cols;
     return { x: Math.max(0, Math.min((s?.cols ?? 1) - 1, x)), y: Math.max(0, Math.min((s?.rows ?? 1) - 1, y)) };
   }
 
@@ -145,7 +176,8 @@ export class PaneView {
     if (!s) return;
     const { w, h } = measureCell();
     const dpr = window.devicePixelRatio || 1;
-    const pw = s.cols * w, ph = s.rows * h;
+    const { cols, vStart, total } = this.wrapMap();
+    const pw = cols * w, ph = total * h;
     if (this.canvas.width !== Math.round(pw * dpr) || this.canvas.height !== Math.round(ph * dpr)) {
       this.canvas.width = Math.round(pw * dpr); this.canvas.height = Math.round(ph * dpr);
       this.canvas.style.width = `${pw}px`; this.canvas.style.height = `${ph}px`;
@@ -157,8 +189,11 @@ export class PaneView {
     g.fillRect(0, 0, pw, ph);
     const baseline = Math.round(h * 0.78 * dpr) / dpr;
     s.rows_data.forEach((row, y) => {
-      const top = y * h;
-      for (const run of batchRow(row, DEF_FG, DEF_BG)) {
+      const n = Math.max(1, Math.ceil((row.length || cols) / cols));
+      for (let sub = 0; sub < n; sub++) {
+      const top = (vStart[y] + sub) * h;
+      const slice = row.slice(sub * cols, sub * cols + cols);
+      for (const run of batchRow(slice, DEF_FG, DEF_BG)) {
         const x = run.col * w;
         if (run.bg) { g.fillStyle = rgbCss(run.bg); g.fillRect(x, top, run.cells * w, h); }
         g.font = fontFor(run, FONT_PX, FONT_FAMILY);
@@ -177,13 +212,15 @@ export class PaneView {
       }
       if (this.sel) {
         g.fillStyle = "rgba(88,91,112,0.65)";
-        for (let x = 0; x < s.cols; x++) if (isSelected(this.sel, x, y)) g.fillRect(x * w, top, w, h);
+        for (let x = 0; x < cols; x++) if (isSelected(this.sel, sub * cols + x, y)) g.fillRect(x * w, top, w, h);
+      }
       }
     });
     const c = s.cursor;
-    if (c.visible && c.y < s.rows && c.x < s.cols) {
+    if (c.visible && c.y < s.rows_data.length && c.x < s.cols) {
+      const csub = Math.floor(c.x / cols), ccol = c.x % cols;
       g.fillStyle = theme.cursor;
-      const cx = c.x * w, cy = c.y * h;
+      const cx = ccol * w, cy = (vStart[c.y] + csub) * h;
       if (!this.focused) { g.strokeStyle = theme.cursor; g.strokeRect(cx + 0.5, cy + 0.5, w - 1, h - 1); }
       else if (c.shape === "bar") g.fillRect(cx, cy, 2, h);
       else if (c.shape === "underline") g.fillRect(cx, cy + h - 2, w, 2);

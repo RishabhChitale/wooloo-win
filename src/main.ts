@@ -496,6 +496,16 @@ function renderPanes() {
       // a shrunken multi-pane grid); desktop keeps the grid untouched, this is a no-op there.
       v.el.classList.toggle("phone-focused", phoneMode() && isFocused);
       v.el.style.display = phoneMode() && !isFocused ? "none" : "";
+      // A split pane's real width (server-decided, shared with whatever else is viewing the same tab) can run
+      // wider than the phone screen. Scaling the canvas distorted the glyphs, so instead soft-wrap overflowing
+      // rows onto extra visual rows -- a client-side rendering choice only, the real pane (and the desktop's
+      // own view of it) is never resized. Off (null) for every other pane, including on desktop.
+      if (phoneMode() && isFocused) {
+        const displayCols = Math.max(1, Math.floor(panesEl.clientWidth / measureCell().w));
+        v.setWrapCols(displayCols);
+      } else {
+        v.setWrapCols(null);
+      }
     }
   }
   paneComposeWrap.hidden = !(phoneMode() && !!focusedPane);
@@ -541,7 +551,8 @@ function reportViewport() {
   lastVp = key;
   fire(api.resizeViewport(selMachine, cols, rows));
 }
-new ResizeObserver(() => reportViewport()).observe(panesEl);
+// Also recompute the phone-focused pane's wrap width (panesEl's own size, which it's based on, just changed).
+new ResizeObserver(() => { reportViewport(); renderPanes(); }).observe(panesEl);
 // terminal.ts dispatches "resize" once web fonts load (cell metrics change); re-measure then.
 window.addEventListener("resize", reportViewport);
 
