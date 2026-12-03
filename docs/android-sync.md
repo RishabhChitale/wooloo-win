@@ -598,3 +598,70 @@ repeated reinstall/relaunch cycles during testing left stale duplicate
 whose surface stream had gone quiet; a client-side force-stop + relaunch
 (`adb shell am force-stop app.wooloo.win`) cleared it immediately, same fix
 as the identical issue hit during the attachment work in §8.
+
+## 12. Phone pane rendering fixes (2026-12-03): clipping, scroll, wrap
+
+After §11's drill-down navigation shipped, live testing on the real phone
+turned up three bugs in the full-screen pane view: text clipping, a
+multi-pane tab's second pane rendering wrong, no scrollback on touch, and
+dead space under the text. All three traced back to one fact: a pane's
+real cell-grid size (`cols`/`rows`) is server-decided and shared with
+whatever else is viewing the same tab (the desktop included) — there is no
+per-pane "maximize" on the wire. `resize_viewport` resizes the whole tab's
+shared grid, which a real split just divides between its panes again. A
+phone-focused pane's real size therefore rarely matches the phone screen.
+
+**First attempt, reverted**: `PaneView.fitTo()` scaled the canvas with a
+CSS `transform: scale()` to exactly fill the screen. This technically
+filled it with no clipping or dead space (confirmed live), but the user
+caught that it visibly distorted the monospace glyphs whenever the real
+aspect ratio didn't match — rejected outright, removed entirely
+(`fitTo`/`clearFit` deleted, `.phone-focused` reverted to natural-size,
+top-left-anchored).
+
+**Second attempt, also incomplete**: natural size, top-left anchored, no
+scale. No distortion, but still genuinely clipped on the right whenever
+the real pane was wider than the phone (an honest limitation, not a
+workaround for one, but still not good enough).
+
+**Landed fix**: soft-wrap overflowing rows onto extra visual lines instead
+of clipping or scaling — `PaneView.setWrapCols()` plus a new `wordWrap()`
+(`src/terminal.ts`) that breaks a row into `WrapSeg`s (`{start, cells}`) at
+word boundaries, same as normal text reflow, hard-splitting a token only
+when it alone is wider than the line (e.g. a long path with no spaces). A
+first version wrapped at a fixed column stride with no word-awareness,
+which visibly split words mid-word ("Center," became "C" / "enter,") and
+rendered flush to the screen edges — both caught live and fixed: word-wrap
+plus a 12px/10px pane margin matching the padding used everywhere else in
+the UI (`#rail-head`, `#chat-list`, ...). `draw()`'s cell/cursor/selection
+math and `cellAt()`'s reverse pixel-to-cell mapping all go through the same
+per-row segment list so a click or the cursor lands on the same logical
+cell draw() put there; identity (one segment per row) when wrapping is off,
+so desktop (`wrapCols` always `null`) is provably unchanged. This is a
+**client-side rendering choice only** — the real pane, and the desktop's
+own view of the same tab, are never resized or otherwise touched.
+`src/terminal.test.ts` covers `wordWrap()` directly (no split on a word
+that fits, hard-split only when a token alone exceeds the width, dropped
+trailing padding, contiguous segment offsets).
+
+**Scrollback: investigated, not a wooloo-win bug, open question for the
+user.** Touch scrollback (`onTouchStart`/`onTouchMove`/`onTouchEnd` plus
+`touch-action: none` so the browser doesn't claim the gesture first) does
+correctly reach the server: a test swipe produces real `tag=13` scroll
+frames in `~/.local/share/wooloo-peer/client.log`. But the on-screen
+content never visibly changes after. Tracing `Command::Scroll` down
+through `crates/wooloo-core/src/manager.rs` (`Command::Scroll { pane_id,
+lines } => ... surface::input_wheel(...)`) shows why: a scroll request is
+forwarded as a **synthetic terminal mouse-wheel event to the remote PTY's
+own application**, not a client-side scrollback buffer — there is no
+`history`/`scrollback` field anywhere in `PaneSurface` (`src/types.ts`);
+`rows_data` is only ever the current visible screen, same as desktop's own
+`onWheel`, which goes through the identical `Command::Scroll` path. So
+whether a swipe (or a desktop wheel scroll) does anything visible depends
+entirely on whether the specific CLI/TUI running in that pane handles
+mouse-wheel scrollback itself — not something client-side pane code
+controls. Still open: does desktop mouse-wheel scrolling currently show
+anything in this same kind of pane? That answer decides whether this is a
+reproducible phone-specific bug worth digging into further, or a
+pre-existing protocol-level limitation (no client-side scrollback exists
+to fall back to) that would need a real new feature, not a fix, to resolve.
