@@ -113,6 +113,30 @@ def read_screen(tid, rows):
 def clean_env():
     return {k: v for k, v in os.environ.items() if not (k.upper().startswith("HC_") or "HERDR" in k.upper())}
 
+def seed_history(scr, tid, max_lines=500):
+    """A freshly started Observer's scr.history is empty -- it only accumulates lines that scroll
+    off the top WHILE this process is alive, so scrolling up on a pane nobody has observed yet (e.g.
+    right after reconnecting) shows nothing even though the real terminal has scrollback. `hc read
+    --lines N` returns that real history (plain text, no color) plus the current screen; take
+    everything above the screen's own height and feed it in as history, oldest first, same shape
+    scr.history already uses. Best effort: left empty on any failure, same as before this existed."""
+    try:
+        c, o, _ = run([HC, "read", tid, "--lines", str(max_lines), "--json"], timeout=5)
+        if c: return
+        text = (json.loads(o).get("text") or "").replace("\r", "")
+    except Exception:
+        return
+    lines = text.split("\n")
+    if len(lines) <= scr.rows: return
+    hist_lines = lines[:len(lines) - scr.rows]
+    cols = scr.cols
+    hist = []
+    for line in hist_lines:
+        row = [(ch if ch.isprintable() and ch else " ", 0, 0, 0, 0) for ch in line[:cols]]
+        row += [(" ", 0, 0, 0, 0)] * (cols - len(row))
+        hist.append(row)
+    scr.history = hist[-vt_mini.HISTORY_CAP:]
+
 class Observer:
     """Follows one core terminal with `hc attach --observe --json` and keeps a colored screen of it."""
     def __init__(self, tid):
@@ -134,8 +158,10 @@ class Observer:
         self.last_start = time.time()
         self.size = self.term_size()
         self.pty = None; self.proc = None
+        scr = vt_mini.Screen(*self.size)
+        seed_history(scr, self.tid)
         with self.lock:
-            self.scr = vt_mini.Screen(*self.size); self.ready = False
+            self.scr = scr; self.ready = False
         if conpty_mini is not None and not (H / ".local/share/wooloo-peer/no-pty").exists():
             try:
                 self.pty = conpty_mini.Pty('"%s" attach %s' % (HC, self.tid), self.size[0], self.size[1], clean_env())
