@@ -28,10 +28,14 @@ button:hover { background: var(--sel); color: var(--text); }
 .empty { padding: 4px 28px; color: var(--over); font-size: 12px; }
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #tabbar { display: flex; align-items: center; background: var(--panel); border-bottom: 1px solid var(--sel); min-height: 34px; }
-#tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; mask-image: linear-gradient(to right, black calc(100% - 16px), transparent); }
+/* The fade (not just the hard clip) is the cue that there's more to scroll; widened so it clears the gap
+   before the Chat button instead of fading right up against it. */
+#tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; mask-image: linear-gradient(to right, black calc(100% - 28px), transparent); }
 #phone-back { flex: none; font-size: 17px; padding: 6px 12px; }
 #phone-back[hidden] { display: none; }
-#chat-toggle-btn { flex: none; margin-right: 8px; }
+/* A border + its own left margin keeps it visually a separate control from the scrolling tab strip, so a
+   clipped tab label never reads as crowding straight into it. */
+#chat-toggle-btn { flex: none; margin: 0 8px 0 6px; padding-left: 14px; border-left: 1px solid var(--sel); }
 #chat-toggle-btn[hidden] { display: none; }
 .tab { padding: 8px 14px; cursor: pointer; font-size: 13px; color: var(--sub); border-bottom: 2px solid transparent; }
 .tab:hover { background: var(--sel); } .tab.active { color: var(--text); border-bottom-color: var(--accent); background: var(--row); }
