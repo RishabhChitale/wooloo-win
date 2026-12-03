@@ -335,3 +335,113 @@ codes, collision guards, revoke UI) and the safe-area/layout pass are both
 complete end to end. The only remaining item before the phone can actually
 reach a live Herdr terminal is item 4, `EmbeddedSshTransport` — still a
 stub. That's the next piece of work.
+
+## 10. Product-shape revision (2026-12-02): chat UI, not a ported terminal
+
+User decision, received after §9's milestone and after `EmbeddedSshTransport`
+step 1 (transport-layer scoping) was already underway:
+
+1. **No agent ever runs on the phone.** PC and Mac remain the only places
+   agents run; the phone is a side-hand convenience extension, not a dev
+   environment.
+2. **The phone UI is a messaging app, not a terminal emulator.** Type
+   messages to the commander pane, chat-bubble style, with camera/photo
+   library/file picker reachable from the compose bar — not the desktop's
+   full cell-grid terminal view.
+3. **One pane visible at a time**, commander or second-commander, switched
+   by a toggle icon. Not the full Pawn-bench/multi-pane grid.
+4. **Herdr's own design language**, not a generic chat-app look — matching
+   how Mac wooloo already presents itself.
+5. **RAM near-nothing.** Lightweight companion, not a heavy client.
+
+`EmbeddedSshTransport` (§3) is unaffected — it's UI-agnostic byte-stream
+plumbing and was correctly **not** paused for this. What changes is what
+consumes its stream. This section is the technical reality-check on that,
+from reading the actual wire protocol (not guessing):
+
+### What's actually on the wire today
+
+Two channels per `Transport::connect` (`transport.rs`):
+- **`Channel::Api`** — newline-delimited JSON-RPC (`ApiClient::call`). Only
+  two methods are used anywhere in wooloo-win today:
+  `session.snapshot` and `events.subscribe`. The snapshot
+  (`api.rs::Snapshot`) is metadata only — workspace/tab/pane ids, labels,
+  focus state, and **`Pane.agent_status` / `Workspace.agent_state`**
+  (free-text, e.g. `"idle"`, confirmed from a real fixture). **No pane
+  text/scrollback content is exposed on this channel at all.**
+- **`Channel::Client`** — the binary "surface" protocol (`surface.rs`).
+  This is the actual terminal: a `hello`/`resize`/frame-decode handshake
+  producing a `Surface{ width, height, cells: Vec<Cell>, cursor, panes,
+  .. }`, where `Cell{ symbol: String, fg, bg, modifier, .. }` is one
+  character cell with styling. **This is the only channel that carries
+  real text**, and it's a full cell-grid snapshot (what desktop's canvas
+  renderer draws), not discrete messages. Input also goes over this
+  channel: `surface::input_text(pane_id, text)` / `input_paste(..)`.
+
+**There is no existing message-log / turn-chunked endpoint.** Herdr's wire
+protocol (as wooloo-win uses it today) is fundamentally a live terminal
+feed, not a chat transcript. Building a chat UI means deriving messages
+client-side; nothing upstream hands them over pre-chunked.
+
+### How "chat bubbles" can be built from this (recommended approach, not yet built)
+
+1. **Use `agent_status` (cheap, JSON, already-structured) as the
+   turn-boundary signal**, not ANSI/heuristic text parsing. A transition
+   idle → working → idle on the focused pane is a natural "the agent just
+   produced a turn" boundary (this is very likely the same signal `hc
+   ls --all`'s own `status: working/idle` surfaces — i.e. the underlying
+   mechanism this very session's pawn-status checks have been polling all
+   along).
+2. **Only open the heavier `Client`/surface connection to pull text when a
+   turn completes** (or while actively viewing the pane), extract the new
+   screen/scrollback content as plain text (walk `cells`, join `symbol`s
+   per row, drop color/style), turn it into one chat bubble, and **discard
+   the cell grid** — don't hold a live Surface in memory continuously.
+   This is what actually delivers the "near-nothing RAM" requirement: no
+   persistent canvas buffer, no continuous redraw loop, no full terminal
+   emulation running at all times.
+3. **Only one `Client` connection open at a time**, for whichever of
+   commander/second-commander is the currently-visible pane (requirement
+   3). The *other* pane's activity (e.g. "second-commander is typing…")
+   can still be shown cheaply from the `Api` channel's `agent_status`
+   alone, without a live `Client` connection to it.
+4. **Sending a message** = `surface::input_text(pane_id, text)` over the
+   `Client` channel — this primitive already exists and needs no new
+   protocol work.
+
+### Attachments (photo/file as part of a message)
+
+**Decided (2026-12-02): "save as file" half** — a second, independent
+SFTP/SCP-style put over `EmbeddedSshTransport`'s already-authenticated,
+host-key-pinned connection, outside the `wooloo-peer api/client` exec
+channel entirely, dropping the file into the Space's working folder.
+Chosen over hunting for a possible Herdr `Api` JSON-RPC file-put method:
+reusing our own already-built secure channel is simpler and doesn't add a
+dependency on unknown Herdr-core behavior. (If a later pawn happens to
+find Herdr's own mechanism trivially, no harm taking that path instead —
+just not worth spending real time searching for it.)
+
+**Open, genuinely unresolved, research in progress: "send as image
+context to the agent" half** (true multimodal attach, not just a file on
+disk). Whether Herdr-core's `Api` protocol has *any* multimodal/image-input
+primitive at all — not just what wooloo-win's existing code happens to
+call, the actual protocol surface — is unknown and being checked. If it
+turns out there's no way to get an image to the agent as real multimodal
+input through Herdr's existing protocol, that's a real v1 limitation to
+tell the user directly ("file-save works, true image-to-agent doesn't
+yet"), not something to work around with a hack.
+
+### Scope implication
+
+No desktop canvas/cell-grid renderer needs porting to the phone. The
+Android frontend becomes: a chat-bubble list (derived from `agent_status`
+transitions + on-demand `Client`-channel text extraction), a compose bar
+(text + camera/photo-library/file-picker), a single-pane toggle, and
+Herdr's visual design language — not a resize-aware terminal emulator.
+This is a smaller, different UI build than what was originally scoped,
+not an addition to it.
+
+**Flagged back to the commander, not yet actioned as code:** no pawn has
+written chat-UI or attachment code against this. `EmbeddedSshTransport`
+step 2 (the byte-stream plumbing) proceeds in parallel, since it doesn't
+depend on how the UI consumes the stream.
