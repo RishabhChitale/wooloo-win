@@ -4,6 +4,7 @@ import { categoryLineColors } from "./theme";
 import { CATEGORY_TITLES, groupSpaces } from "./grouping";
 import { clipboardShortcut, mapKeyEvent } from "./keys";
 import { measureCell, PaneView } from "./terminal";
+import { ChatView } from "./chat";
 import { pathsToPasteText } from "./drop";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { applyMeta, hostOf, peerNodes, moveOrder, presenceLabel, syncBadge, validName, validNotes, isHexColor, PALETTE, type DisplaySpace } from "./meta";
@@ -28,6 +29,8 @@ app.innerHTML = `
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const machinesEl = $("machines"), tabsEl = $("tabs"), panesEl = $("panes"), dlg = $<HTMLDialogElement>("dlg");
+const workEl = $("work");
+const mobileChat = () => window.matchMedia("(max-width: 600px) and (hover: none)").matches;
 
 let api: Api;
 let metas: SpaceMeta[] = [];
@@ -41,6 +44,16 @@ const surfaces = new Map<string, SurfaceEvent>(); // key machine|tab
 let selMachine: string | null = null, selSpace: string | null = null, selTab: string | null = null;
 let focusedPane: string | null = null;
 const views = new Map<string, PaneView>();
+const chat = new ChatView({
+  send: (pid, text) => {
+    if (!selMachine) return;
+    api.sendPaste(selMachine, pid, text)
+      .then(() => api.sendKey(selMachine!, pid, { code: "Enter", ctrl: false, alt: false, shift: false, meta: false }))
+      .catch((e) => { console.warn("chat send failed", e); toast(`Couldn't send: ${e}`); });
+  },
+  attach: () => toast("Attachments aren't wired up to Herdr's transport yet."),
+});
+workEl.appendChild(chat.el);
 
 const fire = (p: Promise<unknown>) => { p.catch((e) => console.warn("backend call failed", e)); }; // never block on dead machines
 const skey = (m: string, t: string) => `${m}|${t}`;
@@ -293,8 +306,30 @@ function renderMain() {
   renderPanes();
 }
 
+/** `agent_status` of one pane, from the latest snapshot (not carried on Surface frames). */
+function paneStatus(mid: string, tabId: string, paneId: string): string | undefined {
+  for (const w of snaps.get(mid)?.workspaces ?? []) {
+    for (const t of w.tabs) {
+      if (t.id !== tabId) continue;
+      const p = t.panes.find((x) => x.id === paneId) as { agent_status?: unknown } | undefined;
+      return typeof p?.agent_status === "string" ? p.agent_status : undefined;
+    }
+  }
+  return undefined;
+}
+
 function renderPanes() {
   const ev = selMachine && selTab ? surfaces.get(skey(selMachine, selTab)) : undefined;
+  if (mobileChat() && ev && selMachine && selTab) {
+    panesEl.style.display = "none";
+    chat.setPanes(ev.panes.map((p) => p.pane_id));
+    chat.update(ev, (pid) => paneStatus(selMachine!, selTab!, pid));
+    chat.show();
+    for (const [id, v] of views) { v.destroy(); views.delete(id); }
+    return;
+  }
+  chat.hide();
+  panesEl.style.display = "";
   const ph = $("placeholder");
   ph.style.display = ev ? "none" : "grid";
   ph.textContent = selSpace ? "Waiting for terminal…" : "Select a Space";
@@ -352,6 +387,9 @@ panesEl.addEventListener("keydown", (e) => {
 let lastVp = "";
 function reportViewport() {
   if (!selMachine) return;
+  // #panes is display:none in chat mode (mobileChat()): its client box collapses to 0, which would
+  // otherwise report a bogus 2x2 viewport and actually resize the remote PTY down to that.
+  if (panesEl.clientWidth === 0 || panesEl.clientHeight === 0) return;
   const { w, h } = measureCell();
   const cols = Math.max(2, Math.floor(panesEl.clientWidth / w)), rows = Math.max(2, Math.floor(panesEl.clientHeight / h));
   const key = `${selMachine}:${cols}x${rows}`;

@@ -83,6 +83,31 @@ dialog .primary { background: var(--accent); color: #11111B; }
 #toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); max-width: 70vw; padding: 10px 14px; background: #313244; color: #cdd6f4; border: 1px solid #585b70; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 50; }
 #toast.show { opacity: 1; }
 
+/* Chat view (docs/android-sync.md §10): one pane visible at a time, chat-bubble style, compose bar with
+   text + camera/photo/file. Hidden on desktop; shown instead of #panes under the phone-portrait media query. */
+#chat { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+#chat[hidden] { display: none; } /* "#chat { display: flex }" otherwise beats the hidden attribute (same pitfall as #notes) */
+#chat-head { display: flex; flex: none; border-bottom: 1px solid var(--sel); }
+#chat-toggle { display: flex; flex: 1; }
+.chat-tab { flex: 1; padding: 10px 8px; font-size: 13px; color: var(--sub); border-bottom: 2px solid transparent; border-radius: 0; }
+.chat-tab:hover { background: var(--sel); color: var(--text); }
+.chat-tab.active { color: var(--text); border-bottom-color: var(--accent); background: var(--row); }
+#chat-list { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.chat-empty { margin: auto; color: var(--over); font-size: 13px; }
+.bubble { max-width: 85%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.4 ui-monospace, Consolas, monospace; }
+.bubble.agent { align-self: flex-start; background: var(--sel); color: var(--text); border-bottom-left-radius: 3px; }
+.bubble.me { align-self: flex-end; background: var(--accent); color: #11111B; border-bottom-right-radius: 3px; font-family: "Segoe UI", system-ui, sans-serif; }
+#att-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px; flex: none; }
+#att-chips:not([hidden]) { padding-bottom: 6px; }
+.chip { display: flex; align-items: center; gap: 4px; background: var(--sel); color: var(--sub); font-size: 11px; padding: 3px 4px 3px 8px; border-radius: 10px; }
+.chip button { padding: 0 2px; color: var(--sub); }
+#compose { display: flex; align-items: flex-end; gap: 4px; flex: none; padding: 8px calc(8px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px)); border-top: 1px solid var(--sel); background: var(--panel); }
+.att-btn { flex: none; font-size: 18px; padding: 6px 7px; line-height: 1; }
+#compose-input { flex: 1; min-width: 0; resize: none; max-height: 120px; background: var(--bg); color: var(--text); border: 1px solid var(--surface1); border-radius: 18px; padding: 8px 14px; font: 14px/1.3 "Segoe UI", system-ui, sans-serif; outline: none; }
+#compose-input:focus { border-color: var(--accent); }
+#send-btn { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: #11111B; font-size: 15px; display: grid; place-items: center; padding: 0; }
+#send-btn:hover { background: var(--accent); filter: brightness(1.1); }
+
 /* Touch screens have no hover: show the machine row's buttons (pair, test, reconnect, remove) all the time. */
 @media (hover: none) {
   .machine-row .acts { display: flex; }
