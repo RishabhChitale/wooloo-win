@@ -295,6 +295,19 @@ right now.
   required checkbox) in `pair.ts`'s `gate()` function, trading the fail-safe
   property for less friction. Not changed now; tracked here in case it
   needs revisiting.
+- **`#notes` ignores its `hidden` attribute on desktop** (found 2026-12-02,
+  safe-area pass): `#notes{display:flex}` in `style.css` overrides the
+  `hidden` attribute, so the (empty) notes column always shows even when
+  nothing should make it visible. Pre-existing, not introduced by the
+  phone work. Fixed for phone-portrait only in the same pass (keeping
+  desktop a true no-op there); the one-line global fix
+  (`#notes[hidden]{display:none}` outside the media query) would change
+  current desktop behavior (notes column disappears until Notes is
+  clicked), so it wasn't applied without a decision on that.
+- **Drag-to-reorder doesn't work on touch** (found 2026-12-02, safe-area
+  pass): the existing reorder feature uses HTML5 drag-and-drop, which
+  touch doesn't support at all. Pre-existing, untested, unrelated to the
+  phone-sync work beyond being noticed while auditing touch interactions.
 
 ## 9. Sequencing
 
@@ -309,4 +322,16 @@ right now.
 5. Phone-initiated pairing protocol (§7). **Done** (commits `9436053`,
    `03492fd`, `a5f3e9e`).
 6. Live-terminal end-to-end test over Tailscale, phone to PC. Blocked on 4.
-7. Safe-area / responsive UI pass (§8). **In progress.**
+7. Safe-area / responsive UI pass (§8). **Done** (commit `cd8c6c6`) —
+   confirmed on the real Pixel 9 Pro XL: content clears the status bar and
+   camera cutout, and the terminal view uses the full screen width instead
+   of being squeezed to 0px. The one open risk from that pass (whether the
+   real device's WebView reports non-zero `env(safe-area-inset-*)` at all)
+   is closed.
+
+**Milestone (2026-12-02): items 1, 2, 3, 5 and 7 are all done and
+confirmed on real hardware.** The pairing system (storage, client-only
+codes, collision guards, revoke UI) and the safe-area/layout pass are both
+complete end to end. The only remaining item before the phone can actually
+reach a live Herdr terminal is item 4, `EmbeddedSshTransport` — still a
+stub. That's the next piece of work.
