@@ -501,7 +501,9 @@ function renderPanes() {
       // rows onto extra visual rows -- a client-side rendering choice only, the real pane (and the desktop's
       // own view of it) is never resized. Off (null) for every other pane, including on desktop.
       if (phoneMode() && isFocused) {
-        const displayCols = Math.max(1, Math.floor(panesEl.clientWidth / measureCell().w));
+        // .pane.phone-focused's own 12px side padding (style.css) narrows its content area; match that here
+        // so wrapped text actually stops at the margin instead of being sized for the full box and then clipped.
+        const displayCols = Math.max(1, Math.floor((panesEl.clientWidth - 24) / measureCell().w));
         v.setWrapCols(displayCols);
       } else {
         v.setWrapCols(null);

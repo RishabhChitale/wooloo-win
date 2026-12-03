@@ -1,4 +1,4 @@
-import type { PaneSurface, RGB } from "./types";
+import type { Cell, PaneSurface, RGB } from "./types";
 import { batchRow, fontFor, rgbCss } from "./runs";
 import { isSelected, normalizeSel, selectionText, type CellPos } from "./selection";
 import { theme } from "./theme";
@@ -12,6 +12,37 @@ export const DEF_FG = hex(theme.foreground);
 export const DEF_BG = hex(theme.background);
 
 export interface CellSize { w: number; h: number }
+
+/** One visual row of a soft-wrapped logical row: `start` is its first logical column, `cells` its content. */
+export interface WrapSeg { start: number; cells: Cell[] }
+
+const isBlank = (c: Cell) => !c.ch || c.ch === " ";
+
+/** Breaks `row` into `WrapSeg`s at most `width` cells wide, at word boundaries where possible (trailing
+ *  blanks -- the normal padding out to the pane's real width -- are dropped first so they don't balloon into
+ *  dozens of empty wrapped lines). Only a single token wider than `width` on its own is hard-split mid-word. */
+export function wordWrap(row: Cell[], width: number): WrapSeg[] {
+  let end = row.length;
+  while (end > 0 && isBlank(row[end - 1])) end--;
+  if (end === 0) return [{ start: 0, cells: [] }];
+  const segs: WrapSeg[] = [];
+  let lineStart = 0, i = 0;
+  while (i < end) {
+    const blank = isBlank(row[i]);
+    let j = i;
+    while (j < end && isBlank(row[j]) === blank) j++;
+    if (j - lineStart > width) {
+      if (i > lineStart) { segs.push({ start: lineStart, cells: row.slice(lineStart, i) }); lineStart = i; }
+      while (j - lineStart > width) {
+        segs.push({ start: lineStart, cells: row.slice(lineStart, lineStart + width) });
+        lineStart += width;
+      }
+    }
+    i = j;
+  }
+  if (lineStart < end) segs.push({ start: lineStart, cells: row.slice(lineStart, end) });
+  return segs;
+}
 
 let measured: (CellSize & { dpr: number }) | null = null;
 /** Cell size in CSS px, snapped to whole device pixels and re-measured when the display scale changes. */
@@ -92,32 +123,37 @@ export class PaneView {
     this.draw();
   }
 
-  /** `cols` to actually render per visual row, and which visual row each logical row starts at (`vStart[y]`),
-   *  given the current wrap setting -- shared by draw() and cellAt() so a pointer position maps back to the
-   *  same logical cell draw() put there. Identity (`cols = s.cols`, `vStart[y] = y`) when wrapping is off. */
-  private wrapMap(): { cols: number; vStart: number[]; total: number } {
+  /** Per logical row, its word-wrapped visual segments, and which visual row each starts at (`vStart[y]`) --
+   *  shared by draw() and cellAt() so a pointer position maps back to the same logical cell draw() put there.
+   *  Identity (one segment per row, `vStart[y] = y`) when wrapping is off. */
+  private wrapMap(): { cols: number; vStart: number[]; segs: WrapSeg[][]; total: number } {
     const s = this.surf;
-    if (!s) return { cols: 1, vStart: [], total: 0 };
+    if (!s) return { cols: 1, vStart: [], segs: [], total: 0 };
     const cols = this.wrapCols && this.wrapCols > 0 && this.wrapCols < s.cols ? this.wrapCols : s.cols;
+    const wrap = cols < s.cols;
     const vStart: number[] = [];
+    const segs: WrapSeg[][] = [];
     let total = 0;
-    for (let y = 0; y < s.rows_data.length; y++) {
+    for (const row of s.rows_data) {
+      const rowSegs = wrap ? wordWrap(row, cols) : [{ start: 0, cells: row }];
+      segs.push(rowSegs);
       vStart.push(total);
-      total += Math.max(1, Math.ceil((s.rows_data[y]?.length || cols) / cols));
+      total += rowSegs.length;
     }
-    return { cols, vStart, total };
+    return { cols, vStart, segs, total };
   }
 
   private cellAt(e: MouseEvent): CellPos {
     const r = this.canvas.getBoundingClientRect();
     const { w, h } = measureCell();
     const s = this.surf;
-    const { cols, vStart, total } = this.wrapMap();
+    const { vStart, segs, total } = this.wrapMap();
     const vx = Math.floor((e.clientX - r.left) / w);
     const visRow = Math.max(0, Math.min(total - 1, Math.floor((e.clientY - r.top) / h)));
     let y = 0;
     for (let i = vStart.length - 1; i >= 0; i--) { if (vStart[i] <= visRow) { y = i; break; } }
-    const x = Math.max(0, Math.min(cols - 1, vx)) + (visRow - vStart[y]) * cols;
+    const seg = segs[y]?.[visRow - vStart[y]] ?? { start: 0, cells: [] };
+    const x = seg.start + Math.max(0, vx);
     return { x: Math.max(0, Math.min((s?.cols ?? 1) - 1, x)), y: Math.max(0, Math.min((s?.rows ?? 1) - 1, y)) };
   }
 
@@ -176,7 +212,7 @@ export class PaneView {
     if (!s) return;
     const { w, h } = measureCell();
     const dpr = window.devicePixelRatio || 1;
-    const { cols, vStart, total } = this.wrapMap();
+    const { cols, vStart, segs, total } = this.wrapMap();
     const pw = cols * w, ph = total * h;
     if (this.canvas.width !== Math.round(pw * dpr) || this.canvas.height !== Math.round(ph * dpr)) {
       this.canvas.width = Math.round(pw * dpr); this.canvas.height = Math.round(ph * dpr);
@@ -188,12 +224,11 @@ export class PaneView {
     g.fillStyle = theme.background;
     g.fillRect(0, 0, pw, ph);
     const baseline = Math.round(h * 0.78 * dpr) / dpr;
-    s.rows_data.forEach((row, y) => {
-      const n = Math.max(1, Math.ceil((row.length || cols) / cols));
-      for (let sub = 0; sub < n; sub++) {
+    segs.forEach((rowSegs, y) => {
+      for (let sub = 0; sub < rowSegs.length; sub++) {
       const top = (vStart[y] + sub) * h;
-      const slice = row.slice(sub * cols, sub * cols + cols);
-      for (const run of batchRow(slice, DEF_FG, DEF_BG)) {
+      const seg = rowSegs[sub];
+      for (const run of batchRow(seg.cells, DEF_FG, DEF_BG)) {
         const x = run.col * w;
         if (run.bg) { g.fillStyle = rgbCss(run.bg); g.fillRect(x, top, run.cells * w, h); }
         g.font = fontFor(run, FONT_PX, FONT_FAMILY);
@@ -212,13 +247,17 @@ export class PaneView {
       }
       if (this.sel) {
         g.fillStyle = "rgba(88,91,112,0.65)";
-        for (let x = 0; x < cols; x++) if (isSelected(this.sel, sub * cols + x, y)) g.fillRect(x * w, top, w, h);
+        for (let x = 0; x < seg.cells.length; x++) if (isSelected(this.sel, seg.start + x, y)) g.fillRect(x * w, top, w, h);
       }
       }
     });
     const c = s.cursor;
     if (c.visible && c.y < s.rows_data.length && c.x < s.cols) {
-      const csub = Math.floor(c.x / cols), ccol = c.x % cols;
+      const rowSegs = segs[c.y] ?? [{ start: 0, cells: [] }];
+      let csub = rowSegs.length - 1, ccol = Math.max(0, c.x - rowSegs[csub].start);
+      for (let k = 0; k < rowSegs.length; k++) {
+        if (c.x < rowSegs[k].start + Math.max(1, rowSegs[k].cells.length)) { csub = k; ccol = c.x - rowSegs[k].start; break; }
+      }
       g.fillStyle = theme.cursor;
       const cx = ccol * w, cy = (vStart[c.y] + csub) * h;
       if (!this.focused) { g.strokeStyle = theme.cursor; g.strokeRect(cx + 0.5, cy + 0.5, w - 1, h - 1); }
