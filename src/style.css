@@ -44,7 +44,9 @@ button:hover { background: var(--sel); color: var(--text); }
 .pane-switch { flex: 1; text-align: center; }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--bg); outline: none; }
 #grid { position: absolute; left: 0; top: 0; }
-.pane { position: absolute; overflow: hidden; border: 0; }
+/* touch-action:none hands touch gestures on a pane straight to its own touchmove handler (scrollback) instead
+   of the browser claiming the first move for a native scroll/pan before JS ever sees it. */
+.pane { position: absolute; overflow: hidden; border: 0; touch-action: none; }
 .pane.focused { box-shadow: inset 0 0 0 1px var(--accent); }
 .pane canvas { display: block; }
 #placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--over); }

@@ -34,7 +34,7 @@ export interface PaneCallbacks {
   scroll(lines: number): void;
 }
 
-/** One pane: a canvas that draws the latest cell grid, with selection, cursor and wheel scrollback. */
+/** One pane: a canvas that draws the latest cell grid, with selection, cursor and wheel/touch scrollback. */
 export class PaneView {
   readonly el: HTMLDivElement;
   private canvas = document.createElement("canvas");
@@ -43,6 +43,8 @@ export class PaneView {
   private sel: [CellPos, CellPos] | null = null;
   private anchor: CellPos | null = null;
   private wheelAcc = 0;
+  private touchY: number | null = null;
+  private touchAcc = 0;
   focused = false;
 
   constructor(readonly paneId: string, private cb: PaneCallbacks) {
@@ -53,6 +55,12 @@ export class PaneView {
     window.addEventListener("mousemove", this.onMove);
     window.addEventListener("mouseup", this.onUp);
     this.el.addEventListener("wheel", (e) => this.onWheel(e), { passive: false });
+    // Touch has no wheel events: a one-finger vertical drag is scrollback instead (not text selection --
+    // phone input goes through the compose bar, not touch-drag select), mirroring onWheel's own accumulator.
+    this.el.addEventListener("touchstart", this.onTouchStart, { passive: false });
+    this.el.addEventListener("touchmove", this.onTouchMove, { passive: false });
+    this.el.addEventListener("touchend", this.onTouchEnd);
+    this.el.addEventListener("touchcancel", this.onTouchEnd);
   }
 
   destroy() {
@@ -72,6 +80,20 @@ export class PaneView {
     st.height = `${(s.rows / totalRows) * 100}%`;
     this.draw();
   }
+
+  /** Phone, one pane full-screen: scales the canvas to exactly fill a `width x height` CSS-px box, instead of
+   *  leaving its real (server-decided) size to clip against a smaller box or leave dead space in a bigger one.
+   *  There is no per-pane resize on the wire for a multi-pane tab (resize_viewport resizes the whole tab's
+   *  shared grid, which a real split divides between panes again) -- scaling the already-drawn canvas is the
+   *  only lever client-side. A no-op until draw() has run at least once (no natural size to scale from yet). */
+  fitTo(width: number, height: number) {
+    const pw = parseFloat(this.canvas.style.width || "0"), ph = parseFloat(this.canvas.style.height || "0");
+    if (!pw || !ph || !width || !height) return;
+    this.canvas.style.transformOrigin = "top left";
+    this.canvas.style.transform = `scale(${width / pw}, ${height / ph})`;
+  }
+  /** Clears a scale fitTo applied; call once a pane is no longer the one phone-focused pane. */
+  clearFit() { this.canvas.style.transform = ""; }
 
   private cellAt(e: MouseEvent): CellPos {
     const r = this.canvas.getBoundingClientRect();
@@ -104,6 +126,25 @@ export class PaneView {
     const lines = Math.trunc(this.wheelAcc);
     if (lines !== 0) { this.wheelAcc -= lines; this.cb.scroll(lines); }
   }
+
+  private onTouchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    this.cb.focus();
+    this.touchY = e.touches[0].clientY;
+    this.touchAcc = 0;
+  };
+  private onTouchMove = (e: TouchEvent) => {
+    if (this.touchY === null || e.touches.length !== 1) return;
+    e.preventDefault();
+    const y = e.touches[0].clientY;
+    const dy = y - this.touchY;
+    this.touchY = y;
+    const { h } = measureCell();
+    this.touchAcc += dy / h; // drag down (content follows finger) => positive = older output, same as onWheel
+    const lines = Math.trunc(this.touchAcc);
+    if (lines !== 0) { this.touchAcc -= lines; this.cb.scroll(lines); }
+  };
+  private onTouchEnd = () => { this.touchY = null; this.touchAcc = 0; };
 
   hasSelection(): boolean { return this.sel !== null; }
   selectedText(): string {
