@@ -53,10 +53,24 @@ pub fn for_machine(m: &Machine) -> Result<Arc<dyn Transport>> {
                 Arc::new(PipeTransport { session: m.session.clone(), pipe_path: m.pipe_path.clone() })
             }
         }
+        #[cfg(not(target_os = "android"))]
         MachineKind::Ssh => Arc::new(SshTransport::new(
             m.ssh_target.clone().unwrap_or_default(),
             m.session.clone(),
         )),
+        // Android has no system ssh and no ~/.ssh: the peer's key, pinned host key and address come from the
+        // credential store written at pairing time (docs/android-sync.md §6). Only paired peers can work.
+        #[cfg(target_os = "android")]
+        MachineKind::Ssh => {
+            let target = m.ssh_target.clone().unwrap_or_default();
+            let creds = crate::peer_store::peer_credentials(&target)?;
+            // TODO(android-sync §3): build `EmbeddedSshTransport::new(creds, m.session.clone())` (russh) here.
+            // Until it exists the credentials are loaded and checked, then the machine fails with this error.
+            return Err(Error::Other(format!(
+                "connecting to {} ({}@{}:{}) is not supported on Android yet: the embedded SSH transport is not implemented",
+                creds.alias, creds.user, creds.host, creds.port
+            )));
+        }
     })
 }
 

@@ -287,12 +287,14 @@ pub struct Accepted {
     replaced: Vec<String>,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 enum KeysOutcome {
     Written,
     /// Needs an elevated prompt; the string says why (path + OS error).
     NeedsElevation(String),
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn write_keys(path: &Path, peer: &str, line: &str, admin: bool, elevated: bool) -> Res<KeysOutcome> {
     use std::io::ErrorKind::PermissionDenied;
     if admin && !elevated {
@@ -361,44 +363,59 @@ fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_
     let cfg = config_dir(&app)?;
     std::fs::create_dir_all(&cfg).map_err(io("create directory", &cfg))?;
 
-    // 1. dispatcher: copy the bundled script into the app config dir
-    let src = app.path().resolve(format!("resources/{DISPATCHER}"), BaseDirectory::Resource).map_err(|e| format!("cannot locate bundled resources/{DISPATCHER}: {e}"))?;
-    let dst = cfg.join(DISPATCHER);
-    std::fs::copy(&src, &dst).map_err(|e| format!("cannot copy dispatcher {} to {}: {e}", src.display(), dst.display()))?;
-    copy_bundled(&app, &cfg);
+    // 1-3 (desktop): dispatcher, authorized_keys entry for the peer, ~/.ssh/wooloo_peers files for system ssh.
+    #[cfg(not(target_os = "android"))]
+    let (needs_elevation, elevated_commands, elevation_reason, ak) = {
+        // 1. dispatcher: copy the bundled script into the app config dir
+        let src = app.path().resolve(format!("resources/{DISPATCHER}"), BaseDirectory::Resource).map_err(|e| format!("cannot locate bundled resources/{DISPATCHER}: {e}"))?;
+        let dst = cfg.join(DISPATCHER);
+        std::fs::copy(&src, &dst).map_err(|e| format!("cannot copy dispatcher {} to {}: {e}", src.display(), dst.display()))?;
+        copy_bundled(&app, &cfg);
 
-    // 2. authorized_keys entry for the peer's key (forced command, restrict)
-    let (admin, elevated) = admin_flags();
-    let ak = authorized_keys_path(admin)?;
-    let hp = herdr_path();
-    let line = pairing::authorized_keys_line(&dst.to_string_lossy(), &peer, hp.as_deref(), &c.public_key).map_err(s)?;
-    // Not elevated: never fail the pairing. Hand the user the exact line and the elevated commands instead.
-    let (needs_elevation, elevated_commands, elevation_reason) = match write_keys(&ak, &peer, &line, admin, elevated)? {
-        KeysOutcome::Written => (None, None, None),
-        KeysOutcome::NeedsElevation(why) => {
-            (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), &line)), Some(why))
+        // 2. authorized_keys entry for the peer's key (forced command, restrict)
+        let (admin, elevated) = admin_flags();
+        let ak = authorized_keys_path(admin)?;
+        let hp = herdr_path();
+        let line = pairing::authorized_keys_line(&dst.to_string_lossy(), &peer, hp.as_deref(), &c.public_key).map_err(s)?;
+        // Not elevated: never fail the pairing. Hand the user the exact line and the elevated commands instead.
+        let (needs_elevation, elevated_commands, elevation_reason) = match write_keys(&ak, &peer, &line, admin, elevated)? {
+            KeysOutcome::Written => (None, None, None),
+            KeysOutcome::NeedsElevation(why) => {
+                (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), &line)), Some(why))
+            }
+        };
+
+        // 3. ssh files for this PC -> peer
+        let dir = home()?.join(".ssh").join("wooloo_peers");
+        std::fs::create_dir_all(&dir).map_err(io("create directory", &dir))?;
+        let kh = dir.join(format!("{peer}.known_hosts"));
+        std::fs::write(&kh, pairing::known_hosts_line(&peer, &c.host_key)).map_err(io("write", &kh))?;
+        let conf = pairing::ssh_conf(&peer, &c.target, &cfg.join(KEY_FILE).to_string_lossy(), &kh.to_string_lossy()).map_err(s)?;
+        let confp = dir.join(format!("{peer}.conf"));
+        std::fs::write(&confp, conf).map_err(io("write", &confp))?;
+        if include_ssh_config {
+            let cp = home()?.join(".ssh").join("config");
+            if std::fs::symlink_metadata(&cp).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                return Err("~/.ssh/config is a symlink; not touching it (Include line skipped, everything else done)".into());
+            }
+            let old = std::fs::read_to_string(&cp).unwrap_or_default();
+            let new = pairing::with_include(&old);
+            if new != old {
+                std::fs::write(&cp, new).map_err(io("write", &cp))?;
+            }
         }
+        (needs_elevation, elevated_commands, elevation_reason, ak.display().to_string())
     };
-
-    // 3. ssh files for this PC -> peer
-    let dir = home()?.join(".ssh").join("wooloo_peers");
-    std::fs::create_dir_all(&dir).map_err(io("create directory", &dir))?;
-    let kh = dir.join(format!("{peer}.known_hosts"));
-    std::fs::write(&kh, pairing::known_hosts_line(&peer, &c.host_key)).map_err(io("write", &kh))?;
-    let conf = pairing::ssh_conf(&peer, &c.target, &cfg.join(KEY_FILE).to_string_lossy(), &kh.to_string_lossy()).map_err(s)?;
-    let confp = dir.join(format!("{peer}.conf"));
-    std::fs::write(&confp, conf).map_err(io("write", &confp))?;
-    if include_ssh_config {
-        let cp = home()?.join(".ssh").join("config");
-        if std::fs::symlink_metadata(&cp).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-            return Err("~/.ssh/config is a symlink; not touching it (Include line skipped, everything else done)".into());
-        }
-        let old = std::fs::read_to_string(&cp).unwrap_or_default();
-        let new = pairing::with_include(&old);
-        if new != old {
-            std::fs::write(&cp, new).map_err(io("write", &cp))?;
-        }
-    }
+    // Android: no sshd (nothing to authorize, no dispatcher) and no system ssh or ~/.ssh. Store the peer's target
+    // and pinned host key in the app-private credential store for the embedded transport (docs/android-sync.md §6).
+    #[cfg(target_os = "android")]
+    let (needs_elevation, elevated_commands, elevation_reason, ak) = {
+        let _ = include_ssh_config;
+        let store = wooloo_core::peer_store::credential_store().ok_or_else(|| "credential store not initialized".to_string())?;
+        store.ensure_device_key().map_err(s)?;
+        store.put(&c).map_err(s)?;
+        (None, None, None, String::new())
+    };
 
     // 4. the machine in machines.toml (re-pairing replaces the old entry), started right away
     let host_alias = format!("wooloo-peer-{peer}");
@@ -421,5 +438,5 @@ fn pair_accept_inner(app: &AppHandle, state: &State<App>, code: String, include_
         }
     }
     state.start(&m);
-    Ok(Accepted { replaced, machine: m, peer_id: peer, needs_elevation, elevated_commands, elevation_reason, authorized_keys_path: ak.display().to_string() })
+    Ok(Accepted { replaced, machine: m, peer_id: peer, needs_elevation, elevated_commands, elevation_reason, authorized_keys_path: ak })
 }

@@ -1,6 +1,28 @@
 node_modules/
 dist/
 target/
-src-tauri/gen/
+# Everything under gen/ is generated and ignored, except the two files
+# below (hand-authored Android manifest edits: 16KB alignment comment,
+# Auto Backup exclusion) that must survive a `tauri android init` re-run.
+# A trailing-slash directory match (src-tauri/gen/) blocks ALL recursion
+# into it, so negation patterns inside it never take effect even in a
+# chain -- git won't even look inside. Using `gen/*` instead avoids that:
+# each ancestor dir is un-ignored and its other contents re-ignored, one
+# level at a time.
+src-tauri/gen/*
+!src-tauri/gen/android/
+src-tauri/gen/android/*
+!src-tauri/gen/android/app/
+src-tauri/gen/android/app/*
+!src-tauri/gen/android/app/src/
+src-tauri/gen/android/app/src/*
+!src-tauri/gen/android/app/src/main/
+src-tauri/gen/android/app/src/main/*
+!src-tauri/gen/android/app/src/main/AndroidManifest.xml
+!src-tauri/gen/android/app/src/main/res/
+src-tauri/gen/android/app/src/main/res/*
+!src-tauri/gen/android/app/src/main/res/xml/
+src-tauri/gen/android/app/src/main/res/xml/*
+!src-tauri/gen/android/app/src/main/res/xml/data_extraction_rules.xml
 .DS_Store
 *.log

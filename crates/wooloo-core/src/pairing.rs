@@ -3,13 +3,20 @@
 //!
 //! A pairing code is `wooloo-pair-v1:` + base64url (no padding) of a JSON object with sorted keys:
 //! `target`, `publicKey`, `hostKey`, `herdrVersion`, `session`, `label`. Decoding always validates.
+//!
+//! A client-only device (the Android phone: no sshd, so no host key and nothing to connect to) presents a
+//! `wooloo-pair-client-v1:` code instead, same encoding, with only `publicKey` and `label`. The prefix is the
+//! version marker, so an older decoder refuses it cleanly; see `ClientPairCode` and `decode_any`.
 use crate::{Error, Result};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const CODE_PREFIX: &str = "wooloo-pair-v1:";
+/// Prefix of a client-only code (`ClientPairCode`).
+pub const CLIENT_CODE_PREFIX: &str = "wooloo-pair-client-v1:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -239,6 +246,94 @@ pub fn peer_id(label: &str) -> String {
     if out.is_empty() { "device".into() } else { out }
 }
 
+/// Client-only pairing code (`wooloo-pair-client-v1:`): a device that connects out but can't be connected to
+/// (the Android phone). It carries only what the accepting side's server half needs: the key to authorize and
+/// the label its peer id comes from. Deliberately no `target`, `hostKey`, `session` or `herdrVersion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientPairCode {
+    /// `type blob` of the device's public key.
+    pub public_key: String,
+    pub label: String,
+}
+
+impl ClientPairCode {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_key(&self.public_key) {
+            return bad("bad publicKey");
+        }
+        // Same label rule as PairCode::validate.
+        if self.label.is_empty() || self.label.chars().count() > 64 || self.label.chars().any(|c| c.is_control()) {
+            return bad("bad label");
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
+        // serde_json::Value keeps keys sorted (no preserve_order feature).
+        let v = serde_json::to_value(self).map_err(|e| Error::Other(e.to_string()))?;
+        Ok(format!("{CLIENT_CODE_PREFIX}{}", URL_SAFE_NO_PAD.encode(v.to_string())))
+    }
+
+    pub fn decode(code: &str) -> Result<Self> {
+        let body = match code.trim().strip_prefix(CLIENT_CODE_PREFIX) {
+            Some(b) => b,
+            None => return bad("not a wooloo-pair-client-v1 code"),
+        };
+        let raw = URL_SAFE_NO_PAD.decode(body).map_err(|_| Error::Other("pairing code: bad base64".into()))?;
+        let c: ClientPairCode = serde_json::from_slice(&raw).map_err(|e| Error::Other(format!("pairing code: {e}")))?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn peer_id(&self) -> String {
+        peer_id(&self.label)
+    }
+}
+
+/// A decoded, validated pairing code of either kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnyPairCode {
+    /// `wooloo-pair-v1:`: a device that can also be connected to (desktop, Mac).
+    Full(PairCode),
+    /// `wooloo-pair-client-v1:`: a device that only connects out (phone).
+    Client(ClientPairCode),
+}
+
+impl AnyPairCode {
+    /// `type blob` of the device key the server half authorizes.
+    pub fn public_key(&self) -> &str {
+        match self {
+            AnyPairCode::Full(c) => &c.public_key,
+            AnyPairCode::Client(c) => &c.public_key,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            AnyPairCode::Full(c) => &c.label,
+            AnyPairCode::Client(c) => &c.label,
+        }
+    }
+
+    pub fn peer_id(&self) -> String {
+        peer_id(self.label())
+    }
+}
+
+/// Decodes either kind of code, picked by prefix. The two prefixes can't be confused: neither starts with the other.
+pub fn decode_any(text: &str) -> Result<AnyPairCode> {
+    let t = text.trim();
+    if t.starts_with(CODE_PREFIX) {
+        PairCode::decode(t).map(AnyPairCode::Full)
+    } else if t.starts_with(CLIENT_CODE_PREFIX) {
+        ClientPairCode::decode(t).map(AnyPairCode::Client)
+    } else {
+        bad("not a wooloo pairing code (it should start with wooloo-pair-v1: or wooloo-pair-client-v1:)")
+    }
+}
+
 /// Quote for `command="..."` inside an authorized_keys line: only `"` is escaped (as `\"`).
 fn cmd_quote(s: &str) -> String {
     s.replace('"', "\\\"")
@@ -277,13 +372,12 @@ pub fn authorized_keys_line(dispatcher: &str, peer: &str, herdr: Option<&str>, p
 pub fn merge_authorized_keys(existing: &str, peer: &str, line: &str) -> (String, bool) {
     let key = line.rsplit(' ').take(2).collect::<Vec<_>>();
     let blob = key.first().copied().unwrap_or("");
-    let marker = format!("peer-dispatch.ps1 -Peer {peer}");
     let mut out: Vec<&str> = Vec::new();
     for l in existing.lines() {
         if l == line {
             return (existing.to_string(), false);
         }
-        if l.contains(&marker) && l.starts_with("command=") {
+        if l.starts_with("command=") && dispatcher_peer(l) == Some(peer) {
             continue;
         }
         if !blob.is_empty() && l.ends_with(blob) && !l.starts_with("command=") {
@@ -294,6 +388,93 @@ pub fn merge_authorized_keys(existing: &str, peer: &str, line: &str) -> (String,
     }
     out.push(line);
     (out.join("\r\n") + "\r\n", true)
+}
+
+fn peer_id_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+}
+
+/// Peer id of a wooloo dispatcher line (`command="... -File <dir>/peer-dispatch.ps1 -Peer <id> ...",restrict <key>`),
+/// as `authorized_keys_line` writes it with the dispatcher path unquoted or quoted (`\"...\"`, path with spaces).
+/// The id ends at a non-id character, so `-Peer mac` is not mistaken for `-Peer mac-studio`. None for other lines.
+pub fn dispatcher_peer(line: &str) -> Option<&str> {
+    if !line.trim_start().starts_with("command=") {
+        return None;
+    }
+    ["peer-dispatch.ps1 -Peer ", "peer-dispatch.ps1\\\" -Peer "].iter().find_map(|m| {
+        let at = line.find(m)? + m.len();
+        let rest = &line[at..];
+        let id = &rest[..rest.find(|c: char| !peer_id_char(c)).unwrap_or(rest.len())];
+        (!id.is_empty()).then_some(id)
+    })
+}
+
+/// The `type blob` key at the end of an authorized_keys line that starts with `command="..."` options
+/// (`\"` inside the quotes is an escaped quote). None if the line has no such options or no key after them.
+fn key_after_options(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("command=\"")?;
+    let b = rest.as_bytes();
+    let mut i = 0;
+    let close = loop {
+        match b.get(i)? {
+            b'\\' if b.get(i + 1) == Some(&b'"') => i += 2,
+            b'"' => break i,
+            _ => i += 1,
+        }
+    };
+    // the rest of the options (`,restrict`) runs up to the first whitespace, then `type blob [comment]`
+    let (_, key) = rest[close + 1..].split_once(char::is_whitespace)?;
+    let mut it = key.split_whitespace();
+    Some(format!("{} {}", it.next()?, it.next()?))
+}
+
+/// Accepting a code whose peer id is already paired to a *different* key would replace that device's
+/// authorized_keys entry (`merge_authorized_keys` drops the old line for the id), silently revoking its access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerIdConflict {
+    /// The peer id both devices map to.
+    pub peer_id: String,
+    /// `type blob` of every key now authorized under this id that differs from the incoming one.
+    pub existing_keys: Vec<String>,
+    /// `SHA256:...` of each of `existing_keys`, same order (`(unreadable key)` if one can't be parsed).
+    pub existing_fingerprints: Vec<String>,
+}
+
+impl PeerIdConflict {
+    /// Text for the review dialog, asking the user to confirm the replacement.
+    pub fn message(&self) -> String {
+        format!(
+            "This PC already has a paired device with id '{}' that uses a different key ({}). Accepting this code \
+             replaces that pairing: the device paired before loses access to this PC. If that is not what you want, \
+             cancel and give the new device a different name. Continue?",
+            self.peer_id,
+            self.existing_fingerprints.join(", ")
+        )
+    }
+}
+
+/// Collision guard for the review step: `authorized_keys` is the text of the file `pair_accept` would write
+/// (empty if it does not exist), `peer` the incoming code's peer id, `public_key` its `type blob` key.
+/// Some(conflict) if a dispatcher entry for `peer` exists with a different key; None for a first pairing,
+/// a re-pair with the same key, or entries for other ids only. Pure: the caller reads the file.
+pub fn peer_id_conflict(authorized_keys: &str, peer: &str, public_key: &str) -> Option<PeerIdConflict> {
+    let incoming = key_of(public_key).unwrap_or_else(|_| public_key.trim().to_string());
+    let mut existing_keys: Vec<String> = Vec::new();
+    for l in authorized_keys.lines() {
+        if dispatcher_peer(l) != Some(peer) {
+            continue;
+        }
+        // An entry for the id whose key can't be read still counts: accepting would delete it.
+        let k = key_after_options(l).unwrap_or_else(|| "(unreadable key)".to_string());
+        if k != incoming && !existing_keys.contains(&k) {
+            existing_keys.push(k);
+        }
+    }
+    if existing_keys.is_empty() {
+        return None;
+    }
+    let existing_fingerprints = existing_keys.iter().map(|k| fingerprint(k).unwrap_or_else(|_| "(unreadable key)".into())).collect();
+    Some(PeerIdConflict { peer_id: peer.to_string(), existing_keys, existing_fingerprints })
 }
 
 /// `~/.ssh/wooloo_peers/<id>.known_hosts` content.
@@ -400,7 +581,7 @@ pub fn admin_flags(whoami_groups: &str) -> (bool, bool) {
     (member, elevated)
 }
 
-/// Runs the system `ssh-keygen` (never bundled crypto).
+/// Runs the system `ssh-keygen` (desktop device-key generation; fingerprints are computed in Rust, see `fingerprint`).
 fn keygen(args: &[&str]) -> Result<String> {
     let mut cmd = std::process::Command::new("ssh-keygen");
     cmd.args(args);
@@ -445,17 +626,76 @@ pub fn key_of(line: &str) -> Result<String> {
     }
 }
 
-/// `SHA256:...` fingerprint of a `type blob` key, via `ssh-keygen -lf`.
-pub fn fingerprint(key: &str) -> Result<String> {
-    if !valid_key(key) {
-        return bad("bad key");
+/// Reads SSH wire-format fields (RFC 4251: uint32 length + bytes).
+struct Wire<'a>(&'a [u8]);
+
+impl<'a> Wire<'a> {
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let n = u32::from_be_bytes(self.0.get(..4)?.try_into().ok()?) as usize;
+        let s = self.0.get(4..4usize.checked_add(n)?)?;
+        self.0 = &self.0[4 + n..];
+        Some(s)
     }
-    let tmp = std::env::temp_dir().join(format!("wooloo-fp-{}.pub", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, format!("{key}\n")).map_err(|e| Error::Other(format!("cannot write {}: {e}", tmp.display())))?;
-    let r = keygen(&["-l", "-f", &tmp.to_string_lossy()]);
-    let _ = std::fs::remove_file(&tmp);
-    let text = r?;
-    text.split_whitespace().nth(1).map(str::to_string).ok_or_else(|| Error::Other("ssh-keygen: no fingerprint".into()))
+
+    /// A non-negative mpint, returned without its leading zero bytes.
+    fn mpint(&mut self) -> Option<&'a [u8]> {
+        let s = self.string()?;
+        if s.first().is_some_and(|b| b & 0x80 != 0) {
+            return None; // negative
+        }
+        let z = s.iter().position(|b| *b != 0).unwrap_or(s.len());
+        Some(&s[z..])
+    }
+}
+
+/// Decoded wire blob of a `type blob` key, after the structure checks `ssh-keygen -l` makes: ed25519 key of
+/// exactly 32 bytes; ecdsa curve name matching the type and an uncompressed point of the curve's size; RSA
+/// exponent nonzero and modulus 1024-16384 bits; no trailing bytes. (Like ssh-keygen -l, the ecdsa point
+/// is not checked to be on the curve.)
+fn key_blob(key: &str) -> Result<Vec<u8>> {
+    let refuse = || bad("bad key");
+    if !valid_key(key) {
+        return refuse();
+    }
+    let Some((ty, b64)) = key.split_once(' ') else { return refuse() };
+    let Ok(raw) = STANDARD.decode(b64) else { return refuse() };
+    let mut w = Wire(&raw);
+    if w.string() != Some(ty.as_bytes()) {
+        return refuse();
+    }
+    let ok = match ty {
+        "ssh-ed25519" => w.string().is_some_and(|k| k.len() == 32),
+        "ssh-rsa" => match (w.mpint(), w.mpint()) {
+            (Some(e), Some(n)) if !e.is_empty() && !n.is_empty() => {
+                let bits = (n.len() - 1) * 8 + (8 - n[0].leading_zeros() as usize);
+                (1024..=16384).contains(&bits)
+            }
+            _ => false,
+        },
+        _ => {
+            // ecdsa-sha2-nistpNNN
+            let curve = &ty["ecdsa-sha2-".len()..];
+            let len = match curve {
+                "nistp256" => 65,
+                "nistp384" => 97,
+                "nistp521" => 133,
+                _ => return refuse(),
+            };
+            w.string() == Some(curve.as_bytes()) && w.string().is_some_and(|q| q.len() == len && q[0] == 0x04)
+        }
+    };
+    if !ok || !w.0.is_empty() {
+        return refuse();
+    }
+    Ok(raw)
+}
+
+/// `SHA256:...` fingerprint of a `type blob` key, exactly as `ssh-keygen -lf` prints it (unpadded standard
+/// base64 of the SHA-256 of the key blob). Pure Rust: works where there is no ssh-keygen (Android). Refuses
+/// keys ssh-keygen would refuse (see `key_blob`), so a fingerprint shown in review is always of a usable key.
+pub fn fingerprint(key: &str) -> Result<String> {
+    let raw = key_blob(key)?;
+    Ok(format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&raw))))
 }
 
 #[cfg(test)]
@@ -755,5 +995,237 @@ mod tests {
         assert!(!elevated_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", &line).is_empty());
         assert!(with_include("").starts_with(INCLUDE_LINE));
         assert_eq!(split_target(&c.target).unwrap(), ("zomato".to_string(), "100.121.45.79".to_string(), 22));
+    }
+
+    // ---- client-only codes (wooloo-pair-client-v1) ----
+
+    fn client() -> ClientPairCode {
+        ClientPairCode { public_key: key("ssh-ed25519"), label: "Pixel 9 Pro XL".into() }
+    }
+
+    fn json_code(prefix: &str, json: serde_json::Value) -> String {
+        format!("{prefix}{}", URL_SAFE_NO_PAD.encode(json.to_string()))
+    }
+
+    #[test]
+    fn client_code_roundtrip() {
+        let c = client();
+        let s = c.encode().unwrap();
+        assert!(s.starts_with(CLIENT_CODE_PREFIX) && !s.contains('='), "{s}");
+        assert_eq!(ClientPairCode::decode(&s).unwrap(), c);
+        assert_eq!(ClientPairCode::decode(&format!("  {s}\r\n")).unwrap(), c);
+        assert_eq!(c.peer_id(), "pixel-9-pro-xl");
+        assert_eq!(decode_any(&s).unwrap(), AnyPairCode::Client(c.clone()));
+        let a = decode_any(&s).unwrap();
+        assert_eq!((a.public_key(), a.label(), a.peer_id()), (c.public_key.as_str(), "Pixel 9 Pro XL", "pixel-9-pro-xl".to_string()));
+    }
+
+    #[test]
+    fn client_code_sorted_keys() {
+        let s = client().encode().unwrap();
+        let json = String::from_utf8(URL_SAFE_NO_PAD.decode(&s[CLIENT_CODE_PREFIX.len()..]).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["label", "publicKey"]);
+        assert!(json.find("\"label\"").unwrap() < json.find("\"publicKey\"").unwrap(), "{json}");
+    }
+
+    #[test]
+    fn wrong_prefix_is_rejected_both_ways() {
+        let full = code().encode().unwrap();
+        let cli = client().encode().unwrap();
+        let e = ClientPairCode::decode(&full).unwrap_err().to_string();
+        assert!(e.contains("not a wooloo-pair-client-v1 code"), "{e}");
+        let e = PairCode::decode(&cli).unwrap_err().to_string();
+        assert!(e.contains("not a wooloo-pair-v1 code"), "{e}");
+        // the right body under the wrong prefix fails too (unknown or missing fields)
+        assert!(ClientPairCode::decode(&format!("{CLIENT_CODE_PREFIX}{}", &full[CODE_PREFIX.len()..])).is_err());
+        assert!(PairCode::decode(&format!("{CODE_PREFIX}{}", &cli[CLIENT_CODE_PREFIX.len()..])).is_err());
+        assert!(decode_any(&format!("{CODE_PREFIX}{}", &cli[CLIENT_CODE_PREFIX.len()..])).is_err());
+        // dispatch
+        assert!(matches!(decode_any(&full).unwrap(), AnyPairCode::Full(_)));
+        assert!(matches!(decode_any(MAC_CODE).unwrap(), AnyPairCode::Full(_)));
+        for t in ["", "nope", "wooloo-pair-v2:abc", "wooloo-pair-client-v2:abc", "WOOLOO-PAIR-V1:abc"] {
+            let e = decode_any(t).unwrap_err().to_string();
+            assert!(e.contains("not a wooloo pairing code"), "{t}: {e}");
+        }
+    }
+
+    #[test]
+    fn client_code_rejects_unknown_fields_and_bad_values() {
+        let c = client();
+        let extra = json_code(CLIENT_CODE_PREFIX, serde_json::json!({"publicKey": c.public_key, "label": "x", "hostKey": c.public_key}));
+        assert!(ClientPairCode::decode(&extra).is_err());
+        assert!(decode_any(&extra).is_err());
+        let extra = json_code(CLIENT_CODE_PREFIX, serde_json::json!({"publicKey": c.public_key, "label": "x", "platform": "android"}));
+        assert!(ClientPairCode::decode(&extra).is_err());
+        let ok = json_code(CLIENT_CODE_PREFIX, serde_json::json!({"publicKey": c.public_key, "label": "x"}));
+        assert!(ClientPairCode::decode(&ok).is_ok());
+        let missing = json_code(CLIENT_CODE_PREFIX, serde_json::json!({"publicKey": c.public_key}));
+        assert!(ClientPairCode::decode(&missing).is_err());
+        assert!(ClientPairCode::decode(&format!("{CLIENT_CODE_PREFIX}!!!")).is_err());
+        let mut b = client();
+        b.public_key = "ssh-ed25519 AAAA".into();
+        assert!(b.validate().is_err() && b.encode().is_err());
+        for l in ["", "x\ny", &"x".repeat(65)] {
+            let mut b = client();
+            b.label = l.into();
+            assert!(b.validate().is_err(), "{l:?}");
+        }
+    }
+
+    /// Security regression guard: a full (v1) code must still carry all six fields. A client-shaped code, or a
+    /// full code with `hostKey` (the pinned host key) left out, must never decode under the v1 prefix.
+    #[test]
+    fn v1_code_missing_host_key_is_rejected() {
+        let c = code();
+        let all = serde_json::json!({"target": c.target, "publicKey": c.public_key, "hostKey": c.host_key,
+            "herdrVersion": c.herdr_version, "session": c.session, "label": c.label});
+        assert!(PairCode::decode(&json_code(CODE_PREFIX, all.clone())).is_ok());
+        for field in ["hostKey", "target", "publicKey", "herdrVersion", "session", "label"] {
+            let mut j = all.clone();
+            j.as_object_mut().unwrap().remove(field);
+            let s = json_code(CODE_PREFIX, j);
+            let e = PairCode::decode(&s).unwrap_err().to_string();
+            assert!(e.contains(&format!("missing field `{field}`")), "{field}: {e}");
+            assert!(decode_any(&s).is_err(), "{field}");
+        }
+        // hostKey present but empty or null is refused too
+        for v in [serde_json::json!(""), serde_json::Value::Null] {
+            let mut j = all.clone();
+            j["hostKey"] = v;
+            assert!(PairCode::decode(&json_code(CODE_PREFIX, j)).is_err());
+        }
+    }
+
+    // ---- peer-id collision guard ----
+
+    fn ed_key(fill: u8) -> String {
+        let mut raw = 11u32.to_be_bytes().to_vec();
+        raw.extend_from_slice(b"ssh-ed25519");
+        raw.extend_from_slice(&[0, 0, 0, 32]);
+        raw.extend_from_slice(&[fill; 32]);
+        format!("ssh-ed25519 {}", STANDARD.encode(raw))
+    }
+
+    #[test]
+    fn peer_id_collision_guard() {
+        let (k1, k2) = (ed_key(1), ed_key(2));
+        let line = |peer: &str, k: &str| authorized_keys_line("C:\\Users\\risha\\AppData\\Roaming\\wooloo\\peer-dispatch.ps1", peer, None, k).unwrap();
+        let ak = format!("ssh-rsa AAAAunrelated me@laptop\r\n{}\r\n", line("rishabhs-macbook-pro", &k1));
+        // nothing paired yet
+        assert_eq!(peer_id_conflict("", "rishabhs-macbook-pro", &k2), None);
+        // same id + same key: a normal re-pair, no warning
+        assert_eq!(peer_id_conflict(&ak, "rishabhs-macbook-pro", &k1), None);
+        assert_eq!(peer_id_conflict(&ak, "rishabhs-macbook-pro", &format!("{k1}\n")), None);
+        // same id + different key: warning naming the id and the existing key
+        let c = peer_id_conflict(&ak, "rishabhs-macbook-pro", &k2).expect("conflict");
+        assert_eq!(c.peer_id, "rishabhs-macbook-pro");
+        assert_eq!(c.existing_keys, vec![k1.clone()]);
+        assert_eq!(c.existing_fingerprints, vec![fingerprint(&k1).unwrap()]);
+        assert!(c.message().contains("'rishabhs-macbook-pro'") && c.message().contains(&c.existing_fingerprints[0]));
+        // different id: no warning, whatever the key
+        assert_eq!(peer_id_conflict(&ak, "pixel-9-pro-xl", &k2), None);
+        assert_eq!(peer_id_conflict(&ak, "pixel-9-pro-xl", &k1), None);
+        // an id that is a prefix of an existing one is a different id
+        assert_eq!(peer_id_conflict(&ak, "rishabhs-macbook", &k2), None);
+        assert_eq!(peer_id_conflict(&ak, "rishabhs-macbook-pro-2", &k2), None);
+        // the default "device" id two unnamed devices share
+        let ak2 = format!("{}\r\n", line("device", &k1));
+        assert!(peer_id_conflict(&ak2, "device", &k2).is_some());
+        // dispatcher path with spaces (written quoted as \"...\"), with -Herdr after the id
+        let q = authorized_keys_line("C:\\Users\\A B\\peer-dispatch.ps1", "mac", Some("C:\\h\\herdr.exe"), &k1).unwrap();
+        assert_eq!(dispatcher_peer(&q), Some("mac"));
+        assert!(peer_id_conflict(&q, "mac", &k2).is_some());
+        assert_eq!(peer_id_conflict(&q, "mac", &k1), None);
+        // a non-wooloo line that merely mentions the marker is not an entry
+        assert_eq!(dispatcher_peer("ssh-ed25519 AAAA peer-dispatch.ps1 -Peer mac"), None);
+        // the result is exactly what merge would replace: accepting k2 drops the k1 line
+        let (merged, _) = merge_authorized_keys(&ak, "rishabhs-macbook-pro", &line("rishabhs-macbook-pro", &k2));
+        assert!(!merged.contains(&k1) && merged.contains(&k2) && merged.contains("AAAAunrelated"));
+    }
+
+    #[test]
+    fn merge_matches_whole_peer_id_and_quoted_paths() {
+        let (k1, k2, k3) = (ed_key(1), ed_key(2), ed_key(3));
+        let d = "C:/w/peer-dispatch.ps1";
+        let mac = authorized_keys_line(d, "mac", None, &k1).unwrap();
+        let studio = authorized_keys_line(d, "mac-studio", None, &k2).unwrap();
+        let text = format!("{mac}\r\n{studio}\r\n");
+        // re-pairing "mac" must not drop "mac-studio" (a prefix of its id)
+        let (t, changed) = merge_authorized_keys(&text, "mac", &authorized_keys_line(d, "mac", None, &k3).unwrap());
+        assert!(changed && t.contains(&studio) && !t.contains(&mac) && t.contains(&k3), "{t}");
+        // a quoted dispatcher path (spaces) is recognized, so re-pairing replaces instead of piling up entries
+        let dq = "C:/Users/A B/peer-dispatch.ps1";
+        let old = authorized_keys_line(dq, "mac", None, &k1).unwrap();
+        let (t, changed) = merge_authorized_keys(&format!("{old}\r\n"), "mac", &authorized_keys_line(dq, "mac", None, &k3).unwrap());
+        assert!(changed && !t.contains(&k1) && t.contains(&k3), "{t}");
+    }
+
+    // ---- pure-Rust fingerprint ----
+
+    /// Expected values are `ssh-keygen -lf` output (OpenSSH_for_Windows and OpenSSH_10.5p1, identical),
+    /// captured 2026-12-02 from these exact keys.
+    const FP_VECTORS: [(&str, &str); 6] = [
+        // MAC_CODE publicKey and hostKey
+        ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBkBNychIGSl+/O7L2illmFTGo2NzFfuEBAlj1TkRRoK", "SHA256:JahbI0QO1pAWRvbuAZjud9gZYIGjN9PQbb/+/zbh3Tw"),
+        ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGftd9YPVJga10wvJ5DvTecy4pOOHHzEkShFkbKySVjM", "SHA256:Jb8q4Qz2EihMijukEjcnkILHwEHou3ijKZkS/y0f8oM"),
+        // ED_BLOB
+        ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICL2jZ5OHmGEQ+JCAFHyZFZq9g9k+e44/DsZhPfT6/d4", "SHA256:K6LHg3y6nMFITw7JxwgfdpAb0iDBSESQILt9Z1kfM2w"),
+        ("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPz7g3It7V8nfhivdPrreSyGgmHyyGWlx2P+Au8/DSqy5XObqKyM4LibJp+ACiPPqlbKRk627OTT1ewjA0QT4vw=", "SHA256:OuY+XceieN89KKZrupnwRpPP/8CAzp/jQpn9mWH4/9o"),
+        ("ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBBL/GDkFaxiNM5ZIRUpJVgksPSGJ/yhoii24STLYC+KvTC7RclKKBxAlWbfV/9/s8MTEaJRMWb7WciWXSMxht6aSttZH8XrGBIlDfcRmUICuQUvZVmcsZgqVWnSr6tIVvQ==", "SHA256:t+nJBZ8QrRth4HZxRWythixM/kZUfAabhv9AT4jGT/c"),
+        ("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC6qLpbOBYiX3VjL1EaCsfg9wN6sEHYEicDoiXJ8/EnknCXXc5tDdIWv/YVRsQGh8jmJKgO99sbJ4wEtfLcg4Kx5p9y73otGJopLC3uaJU8/5exLDl6a1FT+L9/63XyfFGXw9l5o+uctogqIbngyAGaSb4KxGwPyoPiJzGFqon6Vw==", "SHA256:tUeTRr0dw6tSvM8a0ndpsaPQPOgTT7J74/L0IleahVk"),
+    ];
+
+    #[test]
+    fn fingerprint_matches_ssh_keygen() {
+        for (k, fp) in FP_VECTORS {
+            assert_eq!(fingerprint(k).unwrap(), fp, "{k}");
+        }
+        let c = PairCode::decode(MAC_CODE).unwrap();
+        assert_eq!(fingerprint(&c.public_key).unwrap(), FP_VECTORS[0].1);
+        assert_eq!(fingerprint(&c.host_key).unwrap(), FP_VECTORS[1].1);
+        // the 32 x 0x07 fixture key: ssh-keygen -lf says SHA256:gNSIRW+2Iyiuvsdp/bgjy38bvWHw6wQm3tuoXrl3WjQ
+        assert_eq!(fingerprint(&key("ssh-ed25519")).unwrap(), "SHA256:gNSIRW+2Iyiuvsdp/bgjy38bvWHw6wQm3tuoXrl3WjQ");
+    }
+
+    #[test]
+    fn fingerprint_refuses_what_ssh_keygen_refuses() {
+        let ed = |body: &[u8]| {
+            let mut raw = 11u32.to_be_bytes().to_vec();
+            raw.extend_from_slice(b"ssh-ed25519");
+            raw.extend_from_slice(body);
+            format!("ssh-ed25519 {}", STANDARD.encode(raw))
+        };
+        let mut trailing = vec![0, 0, 0, 32];
+        trailing.extend_from_slice(&[7; 33]); // 32-byte key + 1 stray byte (ssh-keygen: "not a public key file")
+        let mut short = vec![0, 0, 0, 31];
+        short.extend_from_slice(&[7; 31]);
+        let mut truncated = vec![0, 0, 0, 32];
+        truncated.extend_from_slice(&[7; 16]);
+        for k in [ed(&trailing), ed(&short), ed(&truncated), ed(&[]),
+            format!("ssh-rsa {RSA_BLOB}"), // 64-bit modulus: ssh-keygen refuses it
+            "ssh-ed25519 AAAA".into(), "nonsense".into(), String::new(),
+            format!("ssh-ed25519 {ED_BLOB} comment")] {
+            assert!(fingerprint(&k).is_err(), "{k}");
+        }
+        // ecdsa: curve name must match the type
+        let p256 = FP_VECTORS[3].0;
+        let raw = STANDARD.decode(p256.split(' ').nth(1).unwrap()).unwrap();
+        let mut swapped = raw.clone();
+        let at = swapped.windows(8).rposition(|w| w == b"nistp256").unwrap();
+        swapped[at..at + 8].copy_from_slice(b"nistp384");
+        assert!(fingerprint(&format!("ecdsa-sha2-nistp256 {}", STANDARD.encode(swapped))).is_err());
+    }
+
+    /// Same answer as the ssh-key crate pawn-8's keygen uses (only built with the embedded-ssh feature).
+    #[cfg(feature = "embedded-ssh")]
+    #[test]
+    fn fingerprint_matches_ssh_key_crate() {
+        use russh::keys::{HashAlg, PublicKey};
+        for (k, fp) in FP_VECTORS {
+            let pk = PublicKey::from_openssh(k).unwrap();
+            assert_eq!(pk.fingerprint(HashAlg::Sha256).to_string(), fp, "{k}");
+            assert_eq!(fingerprint(k).unwrap(), fp);
+        }
     }
 }

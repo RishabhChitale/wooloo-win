@@ -15,6 +15,17 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time"] }
 log = "0.4"
 wooloo-sync = { path = "../wooloo-sync" }
+# SHA256 key fingerprints in pure Rust (pairing.rs `fingerprint`), on every platform. Same version ssh-key uses.
+sha2 = "0.11"
+# embedded-ssh: paired-peer credential store + pure-Rust device keygen (Android; see docs/android-sync.md).
+russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"], optional = true }
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
+zeroize = { version = "1", optional = true }
+
+[features]
+# Needed on Android (src-tauri turns it on for that target). Off on desktop, which keeps using system ssh.
+# Turn it on by hand to run the peer_store tests on desktop: cargo test -p wooloo-core --features embedded-ssh
+embedded-ssh = ["dep:russh", "dep:getrandom", "dep:zeroize"]
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

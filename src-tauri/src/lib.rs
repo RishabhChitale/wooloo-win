@@ -328,6 +328,13 @@ pub fn run() {
     install_panic_hook();
     tauri::Builder::default()
         .setup(|app| {
+            // Android: paired-peer keys live in the app-private no_backup dir (never backed up or transferred),
+            // registered before any machine starts. Desktop keeps ~/.ssh/wooloo_peers + system ssh.
+            #[cfg(target_os = "android")]
+            {
+                let root = app.path().app_data_dir()?.join("no_backup").join("wooloo");
+                wooloo_core::peer_store::set_credential_store(std::sync::Arc::new(wooloo_core::peer_store::JsonFileStore::new(root)))?;
+            }
             let dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&dir)?;
             pair::refresh_dispatcher(app.handle());
