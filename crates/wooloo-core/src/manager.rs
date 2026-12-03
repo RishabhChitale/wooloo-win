@@ -352,6 +352,10 @@ async fn session(
     let mut req = ApiClient::new(req_stream);
     let snap = req.snapshot().await.map_err(|e| Error::protocol(format!("session.snapshot: {e}")))?;
     let mut focused_tab = snap.focused_tab_id.clone().unwrap_or_default();
+    // Once this client has explicitly picked a tab (OpenSpace/SelectTab), that pin sticks: an unrelated
+    // snapshot refresh (any change anywhere the server is watching, not just this tab) must not silently
+    // steal focused_tab back, or this client's own view would go stale while nothing it did caused it to.
+    let mut tab_pinned = false;
     let _ = events.send(Event::Snapshot { machine_id: id.into(), workspaces: snap.workspaces.clone() });
     let mut workspaces = snap.workspaces;
     // Dedicated reader task owns the API connection; the select! below only awaits the channel.
@@ -436,7 +440,9 @@ async fn session(
             snap = api_rx.recv() => {
                 // Any change event made the reader task re-fetch the snapshot.
                 let snap = snap.ok_or_else(|| Error::protocol("api reader stopped"))??;
-                if let Some(ft) = snap.focused_tab_id { focused_tab = ft; }
+                if !tab_pinned {
+                    if let Some(ft) = snap.focused_tab_id { focused_tab = ft; }
+                }
                 workspaces = snap.workspaces;
                 let _ = events.send(Event::Snapshot { machine_id: id.into(), workspaces: workspaces.clone() });
             }
@@ -459,6 +465,7 @@ async fn session(
                         if let Some(w) = workspaces.iter().find(|w| w.id == ws_id) {
                             if let Some(t) = w.tabs.iter().find(|t| t.focused).or(w.tabs.first()) {
                                 focused_tab = t.id.clone();
+                                tab_pinned = true;
                             }
                         }
                         api_via_endpoint(&mut cwr, &dec, "workspace.focus", serde_json::json!({"workspace_id": ws_id})).await?;
@@ -466,6 +473,7 @@ async fn session(
                     }
                     Command::SelectTab(tab_id) => {
                         focused_tab = tab_id.clone();
+                        tab_pinned = true;
                         api_via_endpoint(&mut cwr, &dec, "tab.focus", serde_json::json!({"tab_id": tab_id})).await?;
                         resend_surface(events, id, &focused_tab, &dec);
                     }

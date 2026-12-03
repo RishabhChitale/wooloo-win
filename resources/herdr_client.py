@@ -330,7 +330,7 @@ def pump():
     last_key, terms, last_tree, gen_seen, last_send = None, [], 0, -1, 0
     while not state["stop"]:
         try:
-            DIRTY.wait(0.15); DIRTY.clear()
+            DIRTY.wait(0.05); DIRTY.clear()
             now = time.time()
             if state.get("gen", 0) != gen_seen or now - last_tree > 2.0:
                 t = tree(); gen_seen = state.get("gen", 0); last_tree = now
@@ -338,7 +338,7 @@ def pump():
                     terms = tab_terminals(t) or []
                 ensure_observers(terms)
             if not terms: continue
-            gap = 0.1 - (time.time() - last_send)
+            gap = 0.03 - (time.time() - last_send)
             if gap > 0: time.sleep(gap)
             with slock: cols, rows = state["cols"], state["rows"]
             frame = build_surface(terms, cols, rows)

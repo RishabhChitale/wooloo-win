@@ -690,3 +690,61 @@ fix here was deployed with a direct file copy instead, to unblock
 testing). Also worth noting: Python's bytecode cache (`__pycache__`) next
 to the deployed script can go stale after an in-place edit independently
 of this — delete it after hand-deploying a change, same as was needed here.
+
+**Scrollback, part 2: the real on-device bug (2026-12-03, later the same
+day).** The `history`-seeding fix above was real and necessary, but after
+shipping it the user still reported "I still can't scroll up panes" on
+their actual phone, even though adb-synthetic swipes kept working
+reliably in every automated test. Root-caused by instrumenting both sides
+live (a temporary on-screen touch/surface-event overlay in `terminal.ts`/
+`main.ts`, and temporary log lines in the deployed `herdr_client.py`'s
+wheel handler and send loop — none of this survived into the final diff).
+Findings, in order:
+- Raw touch input (`adb shell getevent`) confirmed genuine, well-formed
+  single-finger swipes reaching the touchscreen driver — ruled out a
+  hardware/input-method problem.
+- The touch handlers in `terminal.ts` *did* fire and call `cb.scroll(n)`
+  correctly for real swipes once the phone's screen hadn't gone idle
+  mid-test (an early false negative was just the lock screen eating the
+  first gesture after a long wait).
+- The PC side genuinely recomputed a different `scroll_off` and a
+  different frame body per swipe (confirmed via `pane_cells`/`pump()`
+  tracing) and actually sent it (`send tag=13`, with a changed `sig`).
+  So every layer *up to the wire* worked.
+- The real bug: `crates/wooloo-core/src/manager.rs`'s `session()` tracks
+  **one `focused_tab` per machine connection**, shared across every tab
+  any client has ever opened on that machine — not one per tab the phone
+  is actually looking at. It's seeded from `snap.focused_tab_id` at
+  connect, explicitly pinned by this client's own `Command::OpenSpace`/
+  `Command::SelectTab`, but then **silently overwritten** by the line
+  `if let Some(ft) = snap.focused_tab_id { focused_tab = ft; }` every time
+  *any* snapshot refresh arrives — which fires on any change the server
+  is watching anywhere, not just this tab (in practice: any of the many
+  other active commander/pawn sessions on the same machine doing
+  anything that changes focus). `Command::FocusPane` (what touching a
+  pane sends) never reasserts it either. Net effect: the phone's own
+  scroll (and, by the same mechanism, plain tab-switching — this is very
+  likely the single root cause behind the separately-reported "switching
+  top-level tabs sometimes shows stale content" bug too) could keep
+  computing correctly server-side while the *push* silently landed under
+  a `tab_id` that no longer matched the phone's `selTab`, so
+  `api.ts`'s `onSurface` handler correctly-but-uselessly stored it and
+  never called `renderPanes()`. Confirmed directly by logging `tab_id`
+  vs `selTab` match on every surface push: long runs of `match=false`
+  for unrelated tabs interleaved with occasional `match=true` bursts,
+  with no correlation to what the user was doing.
+- Fix: `manager.rs` now has a `tab_pinned` bool, set `true` the moment
+  this client explicitly picks a tab (`OpenSpace`/`SelectTab`), after
+  which the snapshot-driven overwrite is skipped entirely. The client's
+  own choice of tab now sticks until it explicitly changes it.
+- Also tightened `herdr_client.py`'s push throttle while here (it was
+  independently making scrolling feel laggy even once it rendered):
+  `DIRTY.wait` 0.15s → 0.05s, minimum gap between sends 0.1s → 0.03s.
+- Caveat found while verifying the fix: a tab/pane can independently have
+  almost no real scrollback *at the herdr-core source itself* — confirmed
+  via `hc read <t> --lines 500 --json` returning `"complete":false,
+  "how":"screen"` (no stitched history at all, just the current screen)
+  for a pane whose underlying tab had just been reorganized by unrelated
+  activity elsewhere. That's a data-availability fact about that specific
+  terminal object, not a regression — it resolves as the terminal
+  accumulates live output, same as any fresh Observer.
