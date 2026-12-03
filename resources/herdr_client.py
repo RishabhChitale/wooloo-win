@@ -164,13 +164,13 @@ class Observer:
             self.scr = scr; self.ready = False
         if conpty_mini is not None and not (H / ".local/share/wooloo-peer/no-pty").exists():
             try:
-                self.pty = conpty_mini.Pty('"%s" attach %s' % (HC, self.tid), self.size[0], self.size[1], clean_env())
+                self.pty = conpty_mini.Pty('"%s" attach --history 2000 %s' % (HC, self.tid), self.size[0], self.size[1], clean_env())
                 threading.Thread(target=self.pty_reader, args=(self.pty, self.scr), daemon=True).start()
                 return
             except Exception as ex:
                 log("pty attach %s failed: %s" % (self.tid, ex)); self.pty = None
         try:
-            self.proc = subprocess.Popen([HC, "attach", "--observe", "--json", self.tid], stdout=subprocess.PIPE,
+            self.proc = subprocess.Popen([HC, "attach", "--observe", "--json", "--history", "2000", self.tid], stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=clean_env(), creationflags=NOWIN)
         except Exception as ex:
             log("observer start %s: %s" % (self.tid, ex)); self.proc = None; return
@@ -440,12 +440,23 @@ def handle_input(r):
         keys = chars_to_keys(txt)
         for i in range(0, len(keys), 64): kq(pane, keys[i:i + 64])
     elif kind == 2:                                  # wheel: dir(4 up/5 down), 0, col, row, 2 raw bytes, lines
-        direction = r.number(); r.number(); r.number(); r.number(); r.i += 2; lines = r.number()
+        direction = r.number(); r.number(); col = r.number(); row = r.number(); r.i += 2; lines = r.number()
         o = OBS.get(pane)
         if o is not None:
             with o.lock:
                 cap = len(o.scr.history)
-            o.scroll_off = max(0, min(o.scroll_off + (lines if direction == 4 else -lines), cap))
+            if cap == 0 and o.pty is not None and o.ready and o.pty.alive():
+                # No real scrollback to page through client-side (typical of a full-screen TUI app
+                # on the alternate screen, which keeps its own scroll position rather than using the
+                # terminal's history buffer) -- forward a real wheel event into the pty instead, the
+                # same input a human scrolling this terminal directly would send, and let the app
+                # redraw itself further back on its own.
+                btn = 64 if direction == 4 else 65
+                clicks = max(1, lines // 3)
+                seq = ("\x1b[<%d;%d;%dM" % (btn, max(1, col), max(1, row))).encode() * clicks
+                o.pty.write(seq)
+            else:
+                o.scroll_off = max(0, min(o.scroll_off + (lines if direction == 4 else -lines), cap))
             DIRTY.set()
     elif kind == 0:                                  # key
         code = r.number(); ch = None

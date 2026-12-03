@@ -740,11 +740,33 @@ Findings, in order:
 - Also tightened `herdr_client.py`'s push throttle while here (it was
   independently making scrolling feel laggy even once it rendered):
   `DIRTY.wait` 0.15s → 0.05s, minimum gap between sends 0.1s → 0.03s.
-- Caveat found while verifying the fix: a tab/pane can independently have
-  almost no real scrollback *at the herdr-core source itself* — confirmed
-  via `hc read <t> --lines 500 --json` returning `"complete":false,
-  "how":"screen"` (no stitched history at all, just the current screen)
-  for a pane whose underlying tab had just been reorganized by unrelated
-  activity elsewhere. That's a data-availability fact about that specific
-  terminal object, not a regression — it resolves as the terminal
-  accumulates live output, same as any fresh Observer.
+- Caveat found while verifying the fix, later shown to be a second, real
+  bug rather than a data-availability fact: Claude Code CLI panes (and
+  presumably any other full-screen TUI agent) specifically kept scrolling
+  only in lockstep with the real desktop app, never on their own. `hc read
+  <t> --lines 500 --json` consistently returned `"complete":false,
+  "how":"screen"` (screen-only, no stitched history) for these panes no
+  matter the `--lines` value, while a plain shell pane on the same machine
+  stitched hundreds of real lines fine — so this is pane-*type*-specific,
+  not about how recently the tab was reorganized. `hc attach --history N`
+  (its own flag for seeding scrollback) turned out to be no help either:
+  its help text says "main screen only", and a direct `hc attach --observe
+  --json --history 2000 <pane>` against one of these panes returned a
+  single small screen redraw, not 2000 lines of real content. The actual
+  explanation: a full-screen TUI agent like Claude Code's CLI runs on the
+  terminal's *alternate* screen and keeps its own internal scroll position
+  for its transcript — there is no separate real scrollback buffer for
+  `hc read`/`--history` to retrieve at all. What looked like "mirroring the
+  desktop" was real: the desktop's own scroll action sends actual mouse-wheel
+  input into the pty, which the CLI's own TUI responds to by redrawing
+  itself further back, and both the desktop and our passive Observer mirror
+  that new output identically — it's live output, not retrieved history.
+  Fix: `herdr_client.py`'s wheel handler (`handle_input`, `kind == 2`) now
+  checks `cap = len(o.scr.history)`; when it's `0` (nothing real to page
+  through locally) it forwards a genuine SGR mouse-wheel sequence
+  (`\x1b[<64/65;col;rowM`) into the attached pty instead of just bumping
+  `scroll_off`, i.e. it does exactly what a human scrolling that terminal
+  directly would do, and lets the TUI redraw its own history. Verified live
+  on-device: two successive real swipes on a Claude Code CLI pane pulled up
+  two distinct, genuinely older points in that conversation's transcript,
+  not a frozen or repeated view.
