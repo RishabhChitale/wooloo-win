@@ -562,15 +562,21 @@ pub fn host_key_error(tried: &[Attempt]) -> String {
     )
 }
 
-/// PowerShell for an elevated prompt that appends `line` to `path` (administrators_authorized_keys) and locks
-/// its ACL the way sshd requires. Single quotes are doubled so any line is a safe PowerShell literal.
-pub fn elevated_commands(path: &str, line: &str) -> String {
+/// PowerShell for an elevated prompt that replaces `peer`'s key line in `path` (administrators_authorized_keys)
+/// with `line` and locks its ACL the way sshd requires. Single quotes are doubled so any line is a safe
+/// PowerShell literal. Removes any existing line for `peer` first (same regex as `elevated_remove_commands`)
+/// before the idempotent-append check, so a re-pair with a new key replaces the old one instead of leaving
+/// both authorized (the elevated-path counterpart of what `merge_authorized_keys` already does in-process).
+pub fn elevated_commands(path: &str, peer: &str, line: &str) -> Result<String> {
+    if peer.is_empty() || peer.len() > 32 || !peer.chars().all(peer_id_char) {
+        return bad("bad peer id");
+    }
     let q = |s: &str| s.replace('\'', "''");
-    format!(
-        "# wooloo: let the paired device log in to this PC (run in PowerShell as Administrator)\n# Adds one restricted key line to the OpenSSH admin keys file (skipped if already there) and locks the file's permissions as sshd requires.\n$p = '{}'\n$line = '{}'\nNew-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null\nif (-not (Test-Path $p) -or -not (Select-String -Path $p -SimpleMatch -Quiet -Pattern $line)) {{ Add-Content -Path $p -Value $line -Encoding ascii }}\nicacls $p /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F'",
+    Ok(format!(
+        "# wooloo: let the paired device log in to this PC (run in PowerShell as Administrator)\n# Replaces any existing key line for device id '{peer}' with one restricted line and locks the OpenSSH admin keys file's permissions as sshd requires.\n$p = '{}'\n$line = '{}'\n$re = '^\\s*command=.*peer-dispatch\\.ps1(\\\\\")? -Peer {peer}(?![a-z0-9-])'\nNew-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null\n$keep = if (Test-Path $p) {{ @(Get-Content -Path $p | Where-Object {{ $_ -cnotmatch $re }}) }} else {{ @() }}\nif (-not ($keep -ccontains $line)) {{ $keep += $line }}\nSet-Content -Path $p -Value $keep -Encoding ascii\nicacls $p /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F'",
         q(path),
         q(line)
-    )
+    ))
 }
 
 /// Parsed `whoami /groups`: (member of the Administrators group, process is elevated).
@@ -1160,16 +1166,19 @@ mod tests {
     }
 
     #[test]
-    fn elevated_script_quotes_and_acl() {
+    fn elevated_script_quotes_and_acl_and_replaces_old_peer_line() {
         let line = "command=\"powershell -File C:/w/p.ps1 -Peer a\",restrict ssh-ed25519 AAAA it's";
-        let s = elevated_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", line);
+        let s = elevated_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", "a", line).unwrap();
         assert!(s.contains("$p = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'"));
         assert!(s.contains("it''s"));
         assert!(s.contains("$line = 'command="));
-        assert!(s.contains("Add-Content -Path $p -Value $line"));
+        assert!(s.contains("-Peer a(?![a-z0-9-])'"), "must remove any existing line for this peer first");
+        assert!(s.contains("Set-Content -Path $p -Value $keep"));
         assert!(s.contains("run in PowerShell as Administrator"));
-        assert!(s.contains("Select-String"), "must be idempotent");
+        assert!(s.contains("ccontains $line"), "must still be idempotent against the same line");
         assert!(s.contains("icacls $p /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F'"));
+        assert!(elevated_commands("p", "a'b", line).is_err());
+        assert!(elevated_commands("p", "", line).is_err());
     }
 
     #[test]
@@ -1201,7 +1210,7 @@ mod tests {
         assert!(!known_hosts_line(&peer, &c.host_key).is_empty());
         let conf = ssh_conf(&peer, &c.target, "C:\\u\\key", "C:\\u\\kh").unwrap();
         assert!(conf.contains("100.121.45.79") && conf.contains("zomato"));
-        assert!(!elevated_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", &line).is_empty());
+        assert!(!elevated_commands("C:\\ProgramData\\ssh\\administrators_authorized_keys", &peer, &line).unwrap().is_empty());
         assert!(with_include("").starts_with(INCLUDE_LINE));
         assert_eq!(split_target(&c.target).unwrap(), ("zomato".to_string(), "100.121.45.79".to_string(), 22));
     }

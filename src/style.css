@@ -64,6 +64,7 @@ dialog .primary { background: var(--accent); color: #11111B; }
 #skew > div { padding: 6px 12px; font-size: 12px; } #skew .warn { background: #4a4126; color: var(--amber); } #skew .error { background: #4a2633; color: var(--red); }
 #work { flex: 1; display: flex; min-height: 0; }
 #notes { width: 280px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--sel); }
+#notes[hidden] { display: none; } /* otherwise "#notes { display: flex }" beats the hidden attribute: the Notes toggle button never actually hid it */
 #notes .notes-head { padding: 8px 12px; font-size: 11px; letter-spacing: .08em; color: var(--over); } #notes-info { color: var(--red); margin-left: 6px; }
 #notes textarea { flex: 1; resize: none; background: var(--bg); color: var(--text); border: 0; padding: 10px 12px; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; outline: none; }
 #notes textarea.bad { box-shadow: inset 0 0 0 1px var(--red); }
@@ -122,5 +123,4 @@ dialog .primary { background: var(--accent); color: #11111B; }
   .tab, #notes-btn { white-space: nowrap; flex: none; }
   #work { flex-direction: column; }
   #notes { width: auto; height: 40%; border-left: 0; border-top: 1px solid var(--sel); }
-  #notes[hidden] { display: none; } /* "#notes { display: flex }" otherwise beats the hidden attribute */
 }

@@ -67,18 +67,21 @@ export function reviewIssues(r: Pick<Review, "conflict" | "host_conflict" | "pee
   return out;
 }
 
-/** The warning banners, each with its own acknowledgement checkbox (id `pair-ack-<key>`). Accept stays
- * disabled until every box is ticked. */
+/** The warning banners. A "conflict" issue carries its own acknowledgement checkbox (id `pair-ack-<key>`) and
+ * Accept stays disabled until it's ticked. An "unavailable" issue (couldn't check, not a known conflict) is
+ * warn-only: shown, but never required, so an admin account running wooloo non-elevated — where the admin
+ * keys file can't be read at all — doesn't need a fresh checkbox tick on every single review. */
 export function issuesHtml(issues: ReviewIssue[]): string {
   return issues.map((i) => {
     const color = i.tone === "conflict" ? "var(--red)" : "var(--amber)";
     const fps = i.fingerprints.length ? `<div>Key it replaces: ${i.fingerprints.map((f) => `<code>${esc(f)}</code>`).join(", ")}</div>` : "";
     const elev = i.tone === "unavailable" && i.needs_elevation ? `<div>Reason: reading that file needs administrator rights. To check first, close wooloo, run it as administrator, and review this code again.</div>` : "";
-    const ack = i.tone === "conflict" ? "I understand: replace the existing pairing" : "I understand it couldn't be checked: accept anyway";
+    const ack = i.tone === "conflict"
+      ? `<label style="display:flex;gap:6px;align-items:center;margin:4px 0 0;color:var(--text);font-size:12px"><input id="pair-ack-${i.key}" type="checkbox" style="width:auto"> I understand: replace the existing pairing</label>`
+      : "";
     return `<div class="pair-issue" data-key="${i.key}" role="alert" style="border:2px solid ${color};border-radius:6px;padding:8px;display:grid;gap:4px;background:rgba(0,0,0,.2)">
       <b style="color:${color}">${i.tone === "conflict" ? "Warning" : "Not checked"}: ${esc(i.title)}</b>
-      <div style="white-space:pre-wrap">${esc(i.message)}</div>${fps}${elev}
-      <label style="display:flex;gap:6px;align-items:center;margin:4px 0 0;color:var(--text);font-size:12px"><input id="pair-ack-${i.key}" type="checkbox" style="width:auto"> ${ack}</label>
+      <div style="white-space:pre-wrap">${esc(i.message)}</div>${fps}${elev}${ack}
     </div>`;
   }).join("");
 }
@@ -225,7 +228,9 @@ export function initPair(addDlg: HTMLDialogElement, onAdded: (m: Machine, replac
   let reviewed = "";
   let issues: ReviewIssue[] = [];
   const gate = () => {
-    const acked = issues.every((i) => dlg.querySelector<HTMLInputElement>(`#pair-ack-${i.key}`)?.checked === true);
+    // Only a "conflict" issue (a known, specific replacement) gates Accept; "unavailable" (couldn't check) is
+    // warn-only and has no checkbox to tick.
+    const acked = issues.filter((i) => i.tone === "conflict").every((i) => dlg.querySelector<HTMLInputElement>(`#pair-ack-${i.key}`)?.checked === true);
     accept.disabled = !reviewed || !acked;
     accept.textContent = !reviewed ? "Accept pairing" : issues.some((i) => i.tone === "conflict") ? "Replace and accept" : issues.length ? "Accept anyway" : "Accept pairing";
     accept.style.cssText = reviewed && issues.length ? "border:1px solid var(--red);color:var(--red)" : "";
@@ -241,7 +246,7 @@ export function initPair(addDlg: HTMLDialogElement, onAdded: (m: Machine, replac
       info.innerHTML = reviewHtml(r, android);
       issues = reviewIssues(r);
       issuesEl.innerHTML = issuesHtml(issues);
-      for (const i of issues) q<HTMLInputElement>(`pair-ack-${i.key}`).addEventListener("change", gate);
+      for (const i of issues) { if (i.tone === "conflict") q<HTMLInputElement>(`pair-ack-${i.key}`).addEventListener("change", gate); }
       if (!android) q("pair-inc").style.display = r.kind === "full" ? "block" : "none"; // a client code writes no ssh config
       reviewed = code;
       gate();

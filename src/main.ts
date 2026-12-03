@@ -42,15 +42,25 @@ const status = new Map<string, MachineStatus>();
 const snaps = new Map<string, Snapshot>();
 const surfaces = new Map<string, SurfaceEvent>(); // key machine|tab
 let selMachine: string | null = null, selSpace: string | null = null, selTab: string | null = null;
+// Touch has no HTML5 drag-and-drop: a long-press-then-drag fallback (Pointer Events) reorders Spaces the same
+// way on a touchscreen. Shared across rows because pointer capture (acquired only once the long-press fires,
+// so an ordinary scroll gesture is never hijacked) keeps delivering events to the one row that started it.
+let touchDragEl: HTMLElement | null = null;
 let focusedPane: string | null = null;
 const views = new Map<string, PaneView>();
+/** Types `text` into `pid` and submits it (paste + Enter, the existing input primitives). */
+function sendChatText(pid: string, text: string) {
+  if (!selMachine) return;
+  api.sendPaste(selMachine, pid, text)
+    .then(() => api.sendKey(selMachine!, pid, { code: "Enter", ctrl: false, alt: false, shift: false, meta: false }))
+    .catch((e) => { console.warn("chat send failed", e); toast(`Couldn't send: ${e}`); });
+}
+
 const chat = new ChatView({
-  send: (pid, text) => {
-    if (!selMachine) return;
-    api.sendPaste(selMachine, pid, text)
-      .then(() => api.sendKey(selMachine!, pid, { code: "Enter", ctrl: false, alt: false, shift: false, meta: false }))
-      .catch((e) => { console.warn("chat send failed", e); toast(`Couldn't send: ${e}`); });
-  },
+  send: sendChatText,
+  // `wooloo.drop` (resources/herdr_compat.py) is only the fallback Python peer's method, not the real herdr.exe
+  // server's Channel::Api protocol (confirmed live: a real peer rejects it as an unknown method). Needs a
+  // connection to herdr-core's own `terminal.put` instead -- a different binary/protocol, not yet wired up.
   attach: () => toast("Attachments aren't wired up to Herdr's transport yet."),
 });
 workEl.appendChild(chat.el);
@@ -158,6 +168,7 @@ function renderRail() {
         const s = document.createElement("div");
         s.className = "space" + (selMachine === m.id && selSpace === w.id ? " active" : "");
         s.draggable = !!w.uuid;
+        s.dataset.spaceId = w.id;
         if (w.color) s.style.borderLeft = `3px solid ${w.color}`;
         const pres = presenceLabel(w.presence);
         s.innerHTML = `<span class="name">${esc(w.label)}</span>${pres ? `<span class="presence" title="${esc(pres)}">${esc(pres)}</span>` : ""}${w.agent_state ? `<span class="agent" title="agent ${esc(w.agent_state)}">&#9679;</span>` : ""}`;
@@ -220,6 +231,54 @@ function wireSpaceRow(el: HTMLElement, mid: string, w: DisplaySpace, group: Disp
     if (from < 0 || to < 0 || from === to) return;
     patch(mid, group[from], { order: moveOrder(group.map((x) => x.order), from, to) });
   });
+
+  // Touch fallback (see touchDragEl above). Ignored for mouse/pen: those use the dragstart/drop pair above.
+  if (!w.uuid) return;
+  const LONG_PRESS_MS = 350, MOVE_SLOP = 10;
+  let pressTimer: number | undefined;
+  let startX = 0, startY = 0;
+  const clearPress = () => { if (pressTimer !== undefined) { clearTimeout(pressTimer); pressTimer = undefined; } };
+  const clearDropMarks = () => document.querySelectorAll(".space.drop").forEach((n) => n.classList.remove("drop"));
+  el.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch") return;
+    startX = e.clientX; startY = e.clientY;
+    const id = e.pointerId;
+    clearPress();
+    pressTimer = window.setTimeout(() => {
+      pressTimer = undefined;
+      touchDragEl = el;
+      el.classList.add("dragging");
+      el.style.touchAction = "none";
+      el.setPointerCapture(id);
+    }, LONG_PRESS_MS);
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "touch") return;
+    if (pressTimer !== undefined && (Math.abs(e.clientX - startX) > MOVE_SLOP || Math.abs(e.clientY - startY) > MOVE_SLOP)) {
+      clearPress(); // moved before the long-press fired: an ordinary scroll, not a drag
+    }
+    if (touchDragEl !== el) return;
+    e.preventDefault();
+    clearDropMarks();
+    (document.elementFromPoint(e.clientX, e.clientY)?.closest(".space") as HTMLElement | null)?.classList.add("drop");
+  });
+  const endTouchDrag = (e: PointerEvent) => {
+    clearPress();
+    if (touchDragEl !== el) return;
+    el.classList.remove("dragging");
+    el.style.touchAction = "";
+    touchDragEl = null;
+    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest(".space") as HTMLElement | null;
+    clearDropMarks();
+    const toId = target?.dataset.spaceId;
+    if (!toId) return;
+    const from = group.findIndex((x) => x.id === w.id);
+    const to = group.findIndex((x) => x.id === toId);
+    if (from < 0 || to < 0 || from === to) return;
+    patch(mid, group[from], { order: moveOrder(group.map((x) => x.order), from, to) });
+  };
+  el.addEventListener("pointerup", endTouchDrag);
+  el.addEventListener("pointercancel", endTouchDrag);
 }
 
 const menuEl = document.createElement("div"); menuEl.id = "menu"; menuEl.hidden = true; document.body.appendChild(menuEl);

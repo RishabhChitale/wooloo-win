@@ -27,21 +27,21 @@ describe("reviewIssues", () => {
     expect(html).toContain("SHA256:old");
     expect(html).toContain('role="alert"');
   });
-  it("renders an unavailable check with its reason, never as clear", () => {
+  it("renders an unavailable check with its reason, never as clear, and never gates Accept with a checkbox", () => {
     const issues = reviewIssues({ ...full, conflict: unavailable("Couldn't check ... needs administrator rights.") });
     expect(issues).toEqual([expect.objectContaining({ key: "conflict", tone: "unavailable", needs_elevation: true })]);
     const html = issuesHtml(issues);
     expect(html).toContain("Couldn&#39;t check ... needs administrator rights.");
     expect(html).toContain("administrator");
-    expect(html).toContain('id="pair-ack-conflict"');
+    expect(html).not.toContain('id="pair-ack-conflict"');
   });
-  it("shows BOTH warnings when both halves report, with separate acknowledgements", () => {
+  it("shows BOTH warnings when both halves report; only the conflict one needs acknowledgement", () => {
     const issues = reviewIssues({ ...full, conflict: unavailable("server half text"), host_conflict: conflict("client half text") });
     expect(issues.map((i) => i.key)).toEqual(["conflict", "host_conflict"]);
     const html = issuesHtml(issues);
     expect(html).toContain("server half text");
     expect(html).toContain("client half text");
-    expect(html).toContain('id="pair-ack-conflict"');
+    expect(html).not.toContain('id="pair-ack-conflict"');
     expect(html).toContain('id="pair-ack-host_conflict"');
   });
   it("fails closed: a missing message or an unknown status still warns", () => {

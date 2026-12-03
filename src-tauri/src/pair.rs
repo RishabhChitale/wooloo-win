@@ -564,7 +564,9 @@ fn server_half(app: &AppHandle, cfg: &Path, c: &AnyPairCode, peer: &str) -> Res<
     // Not elevated: never fail the pairing. Hand the user the exact line and the elevated commands instead.
     let (needs_elevation, elevated_commands, elevation_reason) = match write_keys(&ak, peer, &line, admin, elevated)? {
         KeysOutcome::Written => (None, None, None),
-        KeysOutcome::NeedsElevation(why) => (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), &line)), Some(why)),
+        KeysOutcome::NeedsElevation(why) => {
+            (Some(line.clone()), Some(pairing::elevated_commands(&ak.display().to_string(), peer, &line).map_err(s)?), Some(why))
+        }
     };
     Ok(ServerHalf { needs_elevation, elevated_commands, elevation_reason, authorized_keys_path: Some(ak.display().to_string()) })
 }
@@ -724,10 +726,21 @@ pub fn remove_paired_client(app: AppHandle, peer_id: String) -> Res<Removed> {
         }
         let cfg = config_dir(&app)?;
         let (admin, elevated) = admin_flags();
-        let ak = authorized_keys_path(admin)?;
+        // Prefer whichever authorized_keys file actually has this peer's line: admin_flags()'s group-membership
+        // check reflects this account's CURRENT state, which can differ from pairing time (account added to or
+        // removed from Administrators since) and would otherwise make revoke silently look in the wrong file.
+        let has_peer = |admin: bool| -> bool {
+            authorized_keys_path(admin)
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| pairing::remove_peer_lines(&t, &peer).1 > 0)
+                .unwrap_or(false)
+        };
+        let want_admin = if has_peer(admin) { admin } else if has_peer(!admin) { !admin } else { admin };
+        let ak = authorized_keys_path(want_admin)?;
         let shown = ak.display().to_string();
         let mut removed = 0usize;
-        let outcome = update_keys(&ak, admin, elevated, false, |old| {
+        let outcome = update_keys(&ak, want_admin, elevated, false, |old| {
             let (t, n) = pairing::remove_peer_lines(old, &peer);
             removed = n;
             (t, n > 0)

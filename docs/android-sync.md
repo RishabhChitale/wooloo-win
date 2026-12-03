@@ -245,74 +245,82 @@ wooloo run elevated). Accepted for v1; this is a visible, documented gap
 rather than something silently wrong, and doesn't need a backend addendum
 right now.
 
-## 8. Explicitly deferred (not v1 scope)
+## 8. Status (updated 2026-12-03) and what's actually left
 
-- **Space-metadata sync over the embedded transport** (`MetaStore::
-  sync_ssh_with`, `meta.rs:272`) — Android will be able to view/use live
-  terminals in v1 without this. Without it, Android does not sync Space
-  metadata changes; that's an accepted v1 gap, to be picked up as a
-  fast-follow once live terminal access works end to end. Noted here so it
-  doesn't get lost.
-- **Safe-area / responsive UI pass** (status bar area, hole-punch camera
-  cutout on Pixel 9 Pro XL, general phone-dimension layout) — real UI work,
-  deliberately sequenced after the transport (this doc) rather than before
-  it, since there's little to usefully test the layout against until real
-  content is flowing over a real connection.
+**Done and verified end to end, including against a real paired PC:**
+- Space-metadata sync over the embedded transport. `meta.rs`'s
+  `sync_ssh_with` is now split by `cfg(target_os = "android")`: desktop/Mac
+  keep the system-`ssh` subprocess path; Android opens the allow-listed
+  `wooloo-peer sync` request over the same `EmbeddedSshTransport` the
+  terminal connection already uses (built from the paired credential
+  store), bridging its async stream to the existing blocking
+  `sync_over_with` via `Handle::block_on` (safe: always run inside
+  `spawn_blocking`). No longer a v1 gap.
+- Safe-area / responsive UI pass (as already noted below, §9 item 7).
+- The chat-UI product-shape revision (§10): built (`src/chat.ts`), not just
+  designed. The viewport-resize bug it exposed (`#panes` collapsing to 0 in
+  chat mode made `reportViewport()` report a bogus 2x2 and resize the real
+  remote PTY down to it) is also fixed.
 - **Elevated-path authorized_keys duplicate-key bug** (found 2026-12-02,
-  commit `9436053`'s collision-guard work): when a pairing needs elevation,
-  the generated apply script appends the new authorized_keys line via
-  `Select-String` but does not remove any existing line for that peer id.
-  A re-pair or an id collision on that path leaves **both** the old and new
-  key authorized, rather than correctly replacing the old one (the opposite
-  failure mode from the prefix-match bug fixed in the same commit — that one
-  silently over-revoked; this one silently under-revokes). Pre-existing, not
-  introduced by the phone feature, lower urgency than the collision guard
-  itself (a stale extra key is a smaller risk than silently losing access),
-  but tracked here so it isn't lost.
+  fixed 2026-12-03): `elevated_commands` now takes the peer id and removes
+  any existing line for that peer (same regex as `elevated_remove_commands`)
+  before the idempotent-append check, so a re-pair with a new key replaces
+  the old line instead of leaving both authorized.
+- **Revoke could target the wrong authorized_keys file if admin status
+  changed since pairing** (found 2026-12-02, fixed 2026-12-03):
+  `remove_paired_client` now checks both possible files (reading each,
+  read-only) and acts on whichever actually has the peer's line, falling
+  back to the admin-status-implied file when neither does.
+- **Admin-account review friction** (found 2026-12-02, fixed 2026-12-03):
+  an "unavailable" (couldn't check) issue in the pairing review no longer
+  has an acknowledgement checkbox and no longer gates Accept — only a real
+  "conflict" does. `pair.ts`'s `gate()` and `issuesHtml()` updated
+  accordingly; `pair.test.ts` updated to match.
+- **`#notes` ignored its `hidden` attribute on desktop** (found 2026-12-02,
+  fixed 2026-12-03): `#notes[hidden]{display:none}` is now a plain global
+  rule (the phone-portrait-only duplicate of it was removed as redundant).
+  The notes column now actually hides when the Notes toggle says it should,
+  on desktop too.
+- **Drag-to-reorder didn't work on touch** (found 2026-12-02, fixed
+  2026-12-03): HTML5 drag-and-drop has no touch support at all. Added a
+  parallel long-press-then-drag fallback via Pointer Events in
+  `wireSpaceRow` (main.ts), engaged only for `pointerType === "touch"` so
+  desktop's existing HTML5 DnD is untouched; a long-press (350 ms, &lt;10px
+  of movement) starts the drag and acquires pointer capture, so an ordinary
+  scroll gesture is never hijacked.
+
+**Investigated, corrected scope, not yet buildable as originally planned:**
+- **Attachments (camera/photo/file) are still UI-only.** The §10 plan below
+  ("use `wooloo.drop` as-is") turned out to be wrong when checked against a
+  *real* paired PC, not just the bundled Python fallback: `wooloo.drop` is
+  a method `resources/herdr_compat.py` implements, and that file is only
+  the fallback peer-dispatch responder copied to a peer that has no real
+  `herdr.exe` installed. A peer actually running real Herdr answers over
+  its real `Channel::Api` protocol, whose full method list (confirmed live,
+  2026-12-03: `ping`, `session.snapshot`, `workspace.*`, `tab.*`, `agent.*`,
+  `pane.*`, …) has no `wooloo.drop` and no attachment/upload method of any
+  kind — matching this doc's own §10 research that Channel::Api has zero
+  image/attach/media hits. A `send_attachment` command was built and tested
+  against this exact real PC, confirmed to fail with "unknown variant
+  `wooloo.drop`", then reverted rather than ship something that only works
+  against the fallback responder. The real mechanism, per §10's own
+  research, is `terminal.put` over `hc` (herdr-core)'s own protocol — a
+  different binary and a different connection entirely from anything
+  wooloo-win currently opens. Wiring that up is a real, separate piece of
+  transport work (a new connection type, not a new method call on the
+  existing one), not something to fold into a "finish what's left" pass
+  without scoping it on its own.
+- **`~/.wooloo-drops` cleanup**: moot for now — `herdr_compat.py`'s `drop()`
+  does prune files older than a day on every upload, but since that
+  function is only the fallback responder's (not real Herdr's), this stays
+  untested in practice until attachments actually land against `terminal.put`.
 - **Elevated-script ACL over-grant on a non-admin user's own file** (found
-  2026-12-02, Part 2 of the pairing work): both the add script and the new
-  revoke script always run `icacls /inheritance:r /grant SYSTEM /grant
-  Administrators` after writing. That's correct for
-  `administrators_authorized_keys`, but if either script ever ran on a
-  regular user's own `~/.ssh/authorized_keys` (only reachable via an
-  unusual `PermissionDenied`-on-your-own-file path), it would strip that
-  user's own access to their own file. Narrow edge case, not urgent.
-- **Revoke can target the wrong authorized_keys file if admin status
-  changed since pairing** (found 2026-12-02, Part 2): `remove_paired_client`
-  picks user vs. admin file based on the *current* elevation state, not the
-  state at pairing time. If a peer was paired while admin and the user is
-  no longer admin (or vice versa), revoke looks in the wrong file and
-  silently misses the entry — though `list_paired_clients` does show it as
-  `authorized:false`, so it's visible, just not auto-corrected.
-- **Admin-account review friction** (found 2026-12-02, Part 3): on an admin
-  account running wooloo non-elevated, `administrators_authorized_keys`
-  can't be read, so the server-half conflict check reports `unavailable` on
-  *every* review, requiring a checkbox tick each time before Accept
-  unlocks. This is the guard working exactly as designed (fail-safe, not
-  silently "clear") — not a bug — but it means real day-to-day friction for
-  an admin user who doesn't run wooloo elevated. If this proves annoying in
-  practice, the one-line fix is treating `unavailable` as warn-only (no
-  required checkbox) in `pair.ts`'s `gate()` function, trading the fail-safe
-  property for less friction. Not changed now; tracked here in case it
-  needs revisiting.
-- **`#notes` ignores its `hidden` attribute on desktop** (found 2026-12-02,
-  safe-area pass): `#notes{display:flex}` in `style.css` overrides the
-  `hidden` attribute, so the (empty) notes column always shows even when
-  nothing should make it visible. Pre-existing, not introduced by the
-  phone work. Fixed for phone-portrait only in the same pass (keeping
-  desktop a true no-op there); the one-line global fix
-  (`#notes[hidden]{display:none}` outside the media query) would change
-  current desktop behavior (notes column disappears until Notes is
-  clicked), so it wasn't applied without a decision on that.
-- **Drag-to-reorder doesn't work on touch** (found 2026-12-02, safe-area
-  pass): the existing reorder feature uses HTML5 drag-and-drop, which
-  touch doesn't support at all. Pre-existing, untested, unrelated to the
-  phone-sync work beyond being noticed while auditing touch interactions.
-- **`~/.wooloo-drops` has no observed cleanup** (found 2026-12-02,
-  multimodal/attachment research, §10): `wooloo.drop` saves files there
-  with no seen mechanism removing them over time. Speculative, not a known
-  problem yet — not worth building around now, but watch if it becomes a
-  real storage issue in practice.
+  2026-12-02, not yet fixed): both the add script and the revoke script
+  always run `icacls /inheritance:r /grant SYSTEM /grant Administrators`
+  after writing. Correct for `administrators_authorized_keys`; if either
+  ever ran on a regular user's own `~/.ssh/authorized_keys` (only reachable
+  via an unusual `PermissionDenied`-on-your-own-file path), it would strip
+  that user's own access to their own file. Narrow edge case, not urgent.
 
 ## 9. Sequencing
 
@@ -432,8 +440,24 @@ then a text message naming the path, with the agent CLI (Claude Code,
 Codex, …) opening it itself — multimodal-in-practice depends on the agent,
 not on anything Herdr guarantees.
 
-**Decided (2026-12-02): no new SFTP/SCP transport needed; use `wooloo.drop`
-as-is.** `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
+**Decided (2026-12-02), corrected (2026-12-03): `wooloo.drop` is NOT
+reachable from wooloo-win's existing protocol path against a real peer.**
+The original call below assumed `resources/herdr_compat.py`'s `wooloo.drop`
+(~lines 110–136) was wooloo-win's own Channel::Api method, reachable the
+same way every other call here is. It isn't: that file is only the
+fallback peer-dispatch responder copied to a peer with no real `herdr.exe`
+installed. Built and tested live against a real paired PC (2026-12-03): the
+real Channel::Api server rejects `wooloo.drop` outright ("unknown
+variant"), because its real method list has no attachment/upload method at
+all. See §8 for the corrected status. The actual mechanism is still
+`terminal.put` over `hc`'s own protocol, as this section's own research
+already found — a new connection type is needed, not just a new method
+call on the connection wooloo-win already has open. The original
+reasoning is kept below for the record, but "use `wooloo.drop` as-is" did
+not hold up.
+
+~~**Decided (2026-12-02): no new SFTP/SCP transport needed; use `wooloo.drop`
+as-is.**~~ `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
 already has `wooloo.drop` (~lines 110–136): saves an uploaded file (≤25 MB)
 under `~/.wooloo-drops` and returns the path — the exact same pattern as
 `hc`'s own `terminal.put`, already built, already reachable from
