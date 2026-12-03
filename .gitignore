@@ -1,9 +1,10 @@
 node_modules/
 dist/
 target/
-# Everything under gen/ is generated and ignored, except the two files
-# below (hand-authored Android manifest edits: 16KB alignment comment,
-# Auto Backup exclusion) that must survive a `tauri android init` re-run.
+# Everything under gen/ is generated and ignored, except the files below
+# (hand-authored Android edits: manifest's 16KB alignment comment and Auto
+# Backup exclusion, MainActivity.kt's safe-area inset padding) that must
+# survive a `tauri android init` re-run.
 # A trailing-slash directory match (src-tauri/gen/) blocks ALL recursion
 # into it, so negation patterns inside it never take effect even in a
 # chain -- git won't even look inside. Using `gen/*` instead avoids that:
@@ -19,6 +20,15 @@ src-tauri/gen/android/app/src/*
 !src-tauri/gen/android/app/src/main/
 src-tauri/gen/android/app/src/main/*
 !src-tauri/gen/android/app/src/main/AndroidManifest.xml
+!src-tauri/gen/android/app/src/main/java/
+src-tauri/gen/android/app/src/main/java/*
+!src-tauri/gen/android/app/src/main/java/app/
+src-tauri/gen/android/app/src/main/java/app/*
+!src-tauri/gen/android/app/src/main/java/app/wooloo/
+src-tauri/gen/android/app/src/main/java/app/wooloo/*
+!src-tauri/gen/android/app/src/main/java/app/wooloo/win/
+src-tauri/gen/android/app/src/main/java/app/wooloo/win/*
+!src-tauri/gen/android/app/src/main/java/app/wooloo/win/MainActivity.kt
 !src-tauri/gen/android/app/src/main/res/
 src-tauri/gen/android/app/src/main/res/*
 !src-tauri/gen/android/app/src/main/res/xml/
