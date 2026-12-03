@@ -81,19 +81,6 @@ export class PaneView {
     this.draw();
   }
 
-  /** Phone, one pane full-screen: scales the canvas to exactly fill a `width x height` CSS-px box, instead of
-   *  leaving its real (server-decided) size to clip against a smaller box or leave dead space in a bigger one.
-   *  There is no per-pane resize on the wire for a multi-pane tab (resize_viewport resizes the whole tab's
-   *  shared grid, which a real split divides between panes again) -- scaling the already-drawn canvas is the
-   *  only lever client-side. A no-op until draw() has run at least once (no natural size to scale from yet). */
-  fitTo(width: number, height: number) {
-    const pw = parseFloat(this.canvas.style.width || "0"), ph = parseFloat(this.canvas.style.height || "0");
-    if (!pw || !ph || !width || !height) return;
-    this.canvas.style.transformOrigin = "top left";
-    this.canvas.style.transform = `scale(${width / pw}, ${height / ph})`;
-  }
-  /** Clears a scale fitTo applied; call once a pane is no longer the one phone-focused pane. */
-  clearFit() { this.canvas.style.transform = ""; }
 
   private cellAt(e: MouseEvent): CellPos {
     const r = this.canvas.getBoundingClientRect();

@@ -496,9 +496,6 @@ function renderPanes() {
       // a shrunken multi-pane grid); desktop keeps the grid untouched, this is a no-op there.
       v.el.classList.toggle("phone-focused", phoneMode() && isFocused);
       v.el.style.display = phoneMode() && !isFocused ? "none" : "";
-      // A split pane's real size (server-decided, shared with whatever else is viewing the same tab) rarely
-      // matches the phone's full screen -- scale it to fit instead of letting it clip or leave dead space.
-      if (phoneMode() && isFocused) v.fitTo(panesEl.clientWidth, panesEl.clientHeight); else v.clearFit();
     }
   }
   paneComposeWrap.hidden = !(phoneMode() && !!focusedPane);
@@ -544,8 +541,7 @@ function reportViewport() {
   lastVp = key;
   fire(api.resizeViewport(selMachine, cols, rows));
 }
-// Also re-fit the phone-focused pane's scale (its target box, panesEl's own size, just changed).
-new ResizeObserver(() => { reportViewport(); renderPanes(); }).observe(panesEl);
+new ResizeObserver(() => reportViewport()).observe(panesEl);
 // terminal.ts dispatches "resize" once web fonts load (cell metrics change); re-measure then.
 window.addEventListener("resize", reportViewport);
 

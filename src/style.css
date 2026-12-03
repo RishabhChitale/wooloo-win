@@ -144,5 +144,11 @@ dialog .primary { background: var(--accent); color: #11111B; }
   .tab, #notes-btn { white-space: nowrap; flex: none; }
   #work { flex-direction: column; }
   #notes { width: auto; height: 40%; border-left: 0; border-top: 1px solid var(--sel); }
+  /* A split pane's real size is server-decided and shared with whatever else is viewing the same tab (there is
+     no per-pane "maximize" on the wire -- resize_viewport resizes the whole tab's shared grid, which a real
+     split just divides again). Rather than stretch the canvas to fill the screen -- which visibly distorts
+     monospace text when the real aspect ratio doesn't match -- its box is forced full-screen and the canvas
+     keeps its own real, undistorted size, anchored top-left (the base .pane rule's overflow:hidden then
+     either clips or leaves blank space on the right/bottom only, never mid-line on the left). */
   .pane.phone-focused { left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; }
 }
