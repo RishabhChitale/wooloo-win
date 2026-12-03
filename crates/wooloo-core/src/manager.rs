@@ -13,7 +13,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 pub const BACKOFF_MAX: u64 = 30;
-pub const HANDSHAKE: Duration = Duration::from_secs(5);
+/// Limit on the endpoint's welcome after connecting. Each connect itself is limited by `Transport::connect_timeout`.
+pub const HANDSHAKE: Duration = crate::transport::DEFAULT_CONNECT_TIMEOUT;
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 pub const HEALTH_DEADLINE: Duration = Duration::from_secs(10);
 pub const CELL_PX: (u32, u32) = (9, 18);
@@ -160,6 +161,16 @@ pub fn build_failure(local: bool, tried: &[String], err: &Error, diag: Option<&s
     Failure { reason, tried: tried.to_vec(), hint: None }
 }
 
+/// Shown with a failure that is not retried on a timer (see [`retries_automatically`]).
+pub const NO_AUTO_RETRY_HINT: &str = "Not retried automatically. Reload to try again (after pairing again, if the PC was reinstalled or its SSH keys changed).";
+
+/// Whether a failed connection is retried on the backoff timer. A host-key mismatch (or a refused host
+/// certificate) is not: the machine reached is not the paired peer, possibly an impostor, and re-approaching it
+/// every 30 s forever is wrong. That failure stays on screen until the user reloads or stops the machine.
+pub fn retries_automatically(e: &Error) -> bool {
+    !matches!(e, Error::HostKeyMismatch { .. })
+}
+
 /// Consecutive-failure counter behind the retry delays (1, 2, 4, 8, 16, 30, 30 ... seconds).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Backoff {
@@ -208,8 +219,14 @@ enum Wait {
     Stop,
 }
 
-async fn wait_to_retry(secs: u64, rx: &mut UnboundedReceiver<Command>, cfg: &mut ViewState) -> Wait {
-    let sleep = tokio::time::sleep(Duration::from_secs(secs));
+/// Waits `secs` before the next attempt, or, with `None`, for the user (reload or stop) only.
+async fn wait_to_retry(secs: Option<u64>, rx: &mut UnboundedReceiver<Command>, cfg: &mut ViewState) -> Wait {
+    let sleep = async {
+        match secs {
+            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::pin!(sleep);
     loop {
         tokio::select! {
@@ -224,13 +241,23 @@ async fn wait_to_retry(secs: u64, rx: &mut UnboundedReceiver<Command>, cfg: &mut
     }
 }
 
-async fn run_machine(m: Machine, events: UnboundedSender<Event>, mut rx: UnboundedReceiver<Command>) {
+type Resolved = std::result::Result<Arc<dyn Transport>, Failure>;
+
+async fn run_machine(m: Machine, events: UnboundedSender<Event>, rx: UnboundedReceiver<Command>) {
+    run_machine_with(m, events, rx, |m| Box::pin(async move { resolve_transport(&m).await })).await
+}
+
+/// The machine loop; `resolve` builds the transport for each attempt (tests pass a fake one).
+async fn run_machine_with<R>(m: Machine, events: UnboundedSender<Event>, mut rx: UnboundedReceiver<Command>, mut resolve: R)
+where
+    R: FnMut(Machine) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resolved> + Send>>,
+{
     let mut backoff = Backoff::default();
     let mut cfg = ViewState { cols: 120, rows: 40 };
     loop {
         // Amber while trying: Connecting is sent before every attempt (first, timed retry, manual reload).
         status(&events, &m.id, State::Connecting, None, None);
-        let transport = match resolve_transport(&m).await {
+        let transport = match resolve(m.clone()).await {
             Ok(t) => t,
             Err(f) => {
                 let wait = backoff.next_wait();
@@ -242,7 +269,7 @@ async fn run_machine(m: Machine, events: UnboundedSender<Event>, mut rx: Unbound
                     tried: f.tried,
                     hint: f.hint,
                 });
-                match wait_to_retry(wait, &mut rx, &mut cfg).await {
+                match wait_to_retry(Some(wait), &mut rx, &mut cfg).await {
                     Wait::Stop => return,
                     Wait::Reconnect => backoff.reset(),
                     Wait::Retry => {}
@@ -263,14 +290,19 @@ async fn run_machine(m: Machine, events: UnboundedSender<Event>, mut rx: Unbound
                     backoff.reset();
                 }
                 let f = build_failure(transport.is_local(), &transport.endpoints(), &e, transport.diagnostics().as_deref());
-                let wait = backoff.next_wait();
+                // No timer for a security refusal: the failure stays until the user reloads or stops.
+                let (wait, hint) = if retries_automatically(&e) {
+                    (Some(backoff.next_wait()), f.hint)
+                } else {
+                    (None, Some(NO_AUTO_RETRY_HINT.to_string()))
+                };
                 let _ = events.send(Event::Status {
                     machine_id: m.id.clone(),
                     state: State::Failed,
                     reason: Some(f.reason),
-                    retry_in_secs: Some(wait),
+                    retry_in_secs: wait,
                     tried: f.tried,
-                    hint: f.hint,
+                    hint,
                 });
                 match wait_to_retry(wait, &mut rx, &mut cfg).await {
                     Wait::Stop => return,
@@ -309,12 +341,12 @@ async fn session(
 ) -> Result<Exit> {
     // JSON API: a subscribed connection is event-only (the server closes it on any other request),
     // so events use one connection and snapshots/requests a second one. Subscribe first, then snapshot.
-    let ev_stream = tokio::time::timeout(HANDSHAKE, t.connect(Channel::Api))
+    let ev_stream = tokio::time::timeout(t.connect_timeout(), t.connect(Channel::Api))
         .await
         .map_err(|_| Error::Timeout("api events connect"))??;
     let mut api = ApiClient::new(ev_stream);
     api.subscribe().await.map_err(|e| Error::protocol(format!("events.subscribe: {e}")))?;
-    let req_stream = tokio::time::timeout(HANDSHAKE, t.connect(Channel::Api))
+    let req_stream = tokio::time::timeout(t.connect_timeout(), t.connect(Channel::Api))
         .await
         .map_err(|_| Error::Timeout("api request connect"))??;
     let mut req = ApiClient::new(req_stream);
@@ -339,7 +371,7 @@ async fn session(
     }));
 
     // Binary client endpoint.
-    let client = tokio::time::timeout(HANDSHAKE, t.connect(Channel::Client))
+    let client = tokio::time::timeout(t.connect_timeout(), t.connect(Channel::Client))
         .await
         .map_err(|_| Error::Timeout("client connect"))??;
     let (crd_, mut cwr) = tokio::io::split(client);
@@ -590,16 +622,170 @@ mod tests {
         tx.send(Command::Resize { cols: 5, rows: 6 }).unwrap();
         tx.send(Command::Reconnect).unwrap();
         // A 1-hour wait must end at once on Reconnect (and still apply the earlier Resize).
-        assert!(matches!(wait_to_retry(3600, &mut rx, &mut cfg).await, Wait::Reconnect));
+        assert!(matches!(wait_to_retry(Some(3600), &mut rx, &mut cfg).await, Wait::Reconnect));
         assert_eq!((cfg.cols, cfg.rows), (5, 6));
         tx.send(Command::Stop).unwrap();
-        assert!(matches!(wait_to_retry(3600, &mut rx, &mut cfg).await, Wait::Stop));
+        assert!(matches!(wait_to_retry(Some(3600), &mut rx, &mut cfg).await, Wait::Stop));
     }
 
     #[tokio::test(start_paused = true)]
     async fn wait_elapses_to_retry() {
         let (_tx, mut rx) = unbounded_channel::<Command>();
         let mut cfg = ViewState { cols: 1, rows: 1 };
-        assert!(matches!(wait_to_retry(4, &mut rx, &mut cfg).await, Wait::Retry));
+        assert!(matches!(wait_to_retry(Some(4), &mut rx, &mut cfg).await, Wait::Retry));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_without_timer_waits_for_the_user() {
+        let (tx, mut rx) = unbounded_channel::<Command>();
+        let mut cfg = ViewState { cols: 1, rows: 1 };
+        // No timer: a day passes and it is still waiting.
+        assert!(tokio::time::timeout(Duration::from_secs(86_400), wait_to_retry(None, &mut rx, &mut cfg)).await.is_err());
+        tx.send(Command::Reconnect).unwrap();
+        assert!(matches!(wait_to_retry(None, &mut rx, &mut cfg).await, Wait::Reconnect));
+    }
+
+    /// Fails every connect with the error from `err`, counting the attempts.
+    struct FailingTransport {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        err: fn() -> Error,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for FailingTransport {
+        async fn connect(&self, _: Channel) -> Result<crate::transport::BoxStream> {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err((self.err)())
+        }
+        fn endpoints(&self) -> Vec<String> {
+            vec!["ssh me@pc:22 (wooloo-peer-pc)".into()]
+        }
+    }
+
+    fn mismatch() -> Error {
+        Error::HostKeyMismatch { peer: "wooloo-peer-pc at 100.64.0.1:22".into(), expected: "SHA256:pinned".into(), offered: "SHA256:other".into() }
+    }
+
+    fn refused() -> Error {
+        Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
+    }
+
+    /// Runs the real machine loop over a `FailingTransport` for `secs` of (paused, auto-advanced) time.
+    /// Returns the attempt counter, the command sender, the events so far and the loop's task.
+    async fn run_failing(
+        err: fn() -> Error,
+        secs: u64,
+    ) -> (Arc<std::sync::atomic::AtomicUsize>, UnboundedSender<Command>, UnboundedReceiver<Event>, tokio::task::JoinHandle<()>) {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ev_tx, ev_rx) = unbounded_channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let m = Machine { id: "pc".into(), label: "PC".into(), kind: crate::machines::MachineKind::Ssh, ssh_target: Some("wooloo-peer-pc".into()), session: None, pipe_path: None };
+        let a = attempts.clone();
+        let task = tokio::spawn(run_machine_with(m, ev_tx, cmd_rx, move |_| {
+            let t: Arc<dyn Transport> = Arc::new(FailingTransport { attempts: a.clone(), err });
+            Box::pin(async move { Ok(t) })
+        }));
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        (attempts, cmd_tx, ev_rx, task)
+    }
+
+    fn failed_statuses(ev: &mut UnboundedReceiver<Event>) -> Vec<(Option<String>, Option<u64>, Option<String>)> {
+        let mut v = Vec::new();
+        while let Ok(e) = ev.try_recv() {
+            if let Event::Status { state: State::Failed, reason, retry_in_secs, hint, .. } = e {
+                v.push((reason, retry_in_secs, hint));
+            }
+        }
+        v
+    }
+
+    /// A connect that never answers; `timeout` overrides `connect_timeout` when set.
+    struct StallingTransport {
+        timeout: Option<Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for StallingTransport {
+        async fn connect(&self, _: Channel) -> Result<crate::transport::BoxStream> {
+            std::future::pending().await
+        }
+        fn connect_timeout(&self) -> Duration {
+            self.timeout.unwrap_or(crate::transport::DEFAULT_CONNECT_TIMEOUT)
+        }
+    }
+
+    /// Runs the real machine loop over a `StallingTransport` and returns how long the first connect was given
+    /// before the machine reported Failed, and the reason.
+    async fn time_to_first_failure(timeout: Option<Duration>) -> (Duration, String) {
+        let (ev_tx, mut ev_rx) = unbounded_channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let m = Machine { id: "m".into(), label: "M".into(), kind: crate::machines::MachineKind::Local, ssh_target: None, session: None, pipe_path: None };
+        let start = Instant::now();
+        let task = tokio::spawn(run_machine_with(m, ev_tx, cmd_rx, move |_| {
+            let t: Arc<dyn Transport> = Arc::new(StallingTransport { timeout });
+            Box::pin(async move { Ok(t) })
+        }));
+        let reason = loop {
+            if let Event::Status { state: State::Failed, reason, .. } = ev_rx.recv().await.unwrap() {
+                break reason.unwrap();
+            }
+        };
+        let took = start.elapsed();
+        cmd_tx.send(Command::Stop).unwrap();
+        task.await.unwrap();
+        (took, reason)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_is_limited_by_the_transports_own_timeout() {
+        // Every ordinary transport (pipe, unix socket, system ssh): 5 s, as before.
+        let (took, reason) = time_to_first_failure(None).await;
+        assert_eq!(took, Duration::from_secs(5));
+        assert!(reason.contains("timeout: api events connect"), "{reason}");
+        // A transport that asks for longer (the embedded SSH one) gets it, rather than being cut off at 5 s.
+        let (took, reason) = time_to_first_failure(Some(Duration::from_secs(16))).await;
+        assert_eq!(took, Duration::from_secs(16));
+        assert!(reason.contains("timeout: api events connect"), "{reason}");
+    }
+
+    #[test]
+    fn only_a_host_key_mismatch_skips_auto_retry() {
+        assert!(!retries_automatically(&mismatch()));
+        for e in [refused(), Error::Timeout("api events connect"), Error::Other("cannot reach".into()), Error::protocol("x")] {
+            assert!(retries_automatically(&e), "{e}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_key_mismatch_is_not_retried() {
+        let (attempts, cmd, mut ev, task) = run_failing(mismatch, 600).await;
+        // Ten minutes and exactly one connection attempt: no timed retry towards a possible impostor.
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let failed = failed_statuses(&mut ev);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let (reason, retry, hint) = &failed[0];
+        assert!(reason.as_deref().unwrap().starts_with("SECURITY:"), "{reason:?}");
+        assert_eq!(*retry, None);
+        assert_eq!(hint.as_deref(), Some(NO_AUTO_RETRY_HINT));
+        // A reload from the user does try again (once), then it waits again.
+        cmd.send(Command::Reconnect).unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        cmd.send(Command::Stop).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_failures_still_retry_with_backoff() {
+        for err in [refused as fn() -> Error, || Error::Timeout("api events connect")] {
+            let (attempts, cmd, mut ev, task) = run_failing(err, 600).await;
+            // 1+2+4+8+16+30+30... s of waiting: well over 10 attempts in ten minutes.
+            assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) > 10);
+            let failed = failed_statuses(&mut ev);
+            assert_eq!(failed.iter().map(|f| f.1).take(7).collect::<Vec<_>>(), [1, 2, 4, 8, 16, 30, 30].map(Some));
+            assert!(failed.iter().all(|f| f.2.is_none()), "{failed:?}");
+            cmd.send(Command::Stop).unwrap();
+            task.await.unwrap();
+        }
     }
 }

@@ -22,9 +22,18 @@ pub enum Channel {
     Client,
 }
 
+/// How long the manager waits for one `Transport::connect` unless the transport says otherwise.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn connect(&self, channel: Channel) -> Result<BoxStream>;
+    /// The caller's limit on one `connect`. A transport whose connect does a lot of work itself (the embedded SSH
+    /// one: TCP + key exchange + login + exec, under its own timeouts) returns a longer one, so its own, more
+    /// precise errors are what the user sees.
+    fn connect_timeout(&self) -> Duration {
+        DEFAULT_CONNECT_TIMEOUT
+    }
     /// Last diagnostic text (e.g. ssh stderr tail), if any.
     fn diagnostics(&self) -> Option<String> {
         None
@@ -64,12 +73,7 @@ pub fn for_machine(m: &Machine) -> Result<Arc<dyn Transport>> {
         MachineKind::Ssh => {
             let target = m.ssh_target.clone().unwrap_or_default();
             let creds = crate::peer_store::peer_credentials(&target)?;
-            // TODO(android-sync §3): build `EmbeddedSshTransport::new(creds, m.session.clone())` (russh) here.
-            // Until it exists the credentials are loaded and checked, then the machine fails with this error.
-            return Err(Error::Other(format!(
-                "connecting to {} ({}@{}:{}) is not supported on Android yet: the embedded SSH transport is not implemented",
-                creds.alias, creds.user, creds.host, creds.port
-            )));
+            Arc::new(crate::embedded_ssh::EmbeddedSshTransport::new(creds, m.session.clone())?)
         }
     })
 }
@@ -218,10 +222,7 @@ impl SshTransport {
         if host.is_empty() || host.starts_with('-') {
             return Err(Error::Other("invalid ssh target".into()));
         }
-        let session = self.session.clone().unwrap_or_else(|| "default".into());
-        if !session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') || session.len() > 64 {
-            return Err(Error::Other("session name not allowed over ssh bridge".into()));
-        }
+        let session = bridge_session(self.session.as_deref())?;
         let bridge = match channel {
             Channel::Api => "remote-api-bridge",
             Channel::Client => "remote-client-bridge",
@@ -251,16 +252,34 @@ impl SshTransport {
             // Paired peer: its forced-command dispatcher accepts only allow-listed requests and
             // substitutes its OWN paired Herdr path (the pair code carries none), so never send a
             // generic script that guesses `$HOME/.local/bin/herdr`.
-            let verb = match channel {
-                Channel::Api => "api",
-                Channel::Client => "client",
-            };
-            a.push(format!("wooloo-peer {verb} {session}"));
+            a.push(peer_request(channel, Some(&session))?);
         } else {
             a.push(format!("/bin/sh -c {}", sh_quote(&remote_script(&session, bridge))));
         }
         Ok(a)
     }
+}
+
+/// The Herdr session name sent over an ssh bridge: `session`, else `"default"`. Only `[A-Za-z0-9_-]{1,64}`
+/// is allowed (stricter than `valid_session`: no dots), since a paired PC's dispatcher matches exactly that.
+pub fn bridge_session(session: Option<&str>) -> Result<String> {
+    let s = session.unwrap_or("default");
+    if s.is_empty() || s.len() > 64 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(Error::Other("session name not allowed over ssh bridge".into()));
+    }
+    Ok(s.to_string())
+}
+
+/// The remote command for a paired peer, exactly `wooloo-peer api <session>` / `wooloo-peer client <session>`:
+/// the only requests the peer's forced-command dispatcher (resources/peer-dispatch.ps1) allows. Shared by the
+/// system-ssh transport and the embedded one (Android) so the two can never drift.
+pub fn peer_request(channel: Channel, session: Option<&str>) -> Result<String> {
+    let session = bridge_session(session)?;
+    let verb = match channel {
+        Channel::Api => "api",
+        Channel::Client => "client",
+    };
+    Ok(format!("wooloo-peer {verb} {session}"))
 }
 
 /// Splits `user@host:port` (a bare `host:port` too); IPv6 literals are left alone.
@@ -384,5 +403,18 @@ mod tests {
         assert_eq!(t.args(Channel::Api).unwrap().last().unwrap(), "wooloo-peer api wooloo");
         assert_eq!(t.args(Channel::Client).unwrap().last().unwrap(), "wooloo-peer client wooloo");
         assert!(!t.args(Channel::Api).unwrap().last().unwrap().contains("herdr"));
+    }
+
+    #[test]
+    fn peer_request_format_and_session_rules() {
+        assert_eq!(peer_request(Channel::Api, None).unwrap(), "wooloo-peer api default");
+        assert_eq!(peer_request(Channel::Client, Some("w_1-x")).unwrap(), "wooloo-peer client w_1-x");
+        let long = "x".repeat(65);
+        for bad in ["", "a.b", "a b", "a;b", "$(x)", "..", long.as_str()] {
+            assert!(peer_request(Channel::Api, Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(peer_request(Channel::Api, Some(&"x".repeat(64))).is_ok());
+        // the system-ssh transport refuses the same sessions
+        assert!(SshTransport::new("wooloo-peer-x".into(), Some("a.b".into())).args(Channel::Api).is_err());
     }
 }
