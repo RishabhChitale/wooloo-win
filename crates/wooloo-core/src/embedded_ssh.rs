@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, Rea
 /// TCP connect limit (as desktop's `ConnectTimeout=5`).
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Limit on the whole setup: TCP + key exchange + host-key check + login + channel + exec.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// What `connect_timeout` asks of the caller (the manager): the setup limit plus a moment, so this transport's own
 /// timeouts always fire first and the user gets their specific text (e.g. "check Tailscale") and diagnostics.
 const CALLER_TIMEOUT: Duration = Duration::from_secs(SETUP_TIMEOUT.as_secs() + 1);
@@ -207,7 +207,9 @@ impl EmbeddedSshTransport {
     }
 
     /// TCP + handshake + login + exec; on success, a stream over the channel (see `pump_*`).
-    async fn open(&self, request: String) -> Result<BoxStream> {
+    /// `pub(crate)`: `meta::sync_ssh_with`'s Android path calls this directly for the `wooloo-peer sync`
+    /// request, which isn't a [`Channel`] and so doesn't go through [`Transport::connect`].
+    pub(crate) async fn open(&self, request: String) -> Result<BoxStream> {
         let tcp = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, tokio::net::TcpStream::connect((self.host.as_str(), self.port))).await {
             Err(_) => return Err(self.unreachable("no answer within 5 s")),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {

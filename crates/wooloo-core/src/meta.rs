@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 use wooloo_sync::validate::SPACE_FIELDS;
 use wooloo_sync::{exchange, now_ms, state, Hlc, Outcome, Rejection, Replica};
@@ -269,6 +270,7 @@ impl MetaStore {
         self.sync_ssh_with(host_alias, None)
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn sync_ssh_with(&self, host_alias: &str, local_version: Option<&str>) -> Result<SyncReport> {
         if !valid_alias(host_alias) {
             return Err(Error::Other("sync needs a paired machine (wooloo-peer-<id>)".into()));
@@ -298,6 +300,49 @@ impl MetaStore {
         drop(from_peer);
         let _ = child.wait();
         res
+    }
+
+    /// Android has no system `ssh`: open the request over the same embedded (russh) transport the
+    /// terminal connection uses, via the credential store written at pairing time. `sync_over_with`
+    /// only needs blocking `Read`/`Write`, so the async stream is bridged with `Handle::block_on`
+    /// (safe here: every caller of `sync_ssh_with` already runs this on a `spawn_blocking` thread).
+    #[cfg(target_os = "android")]
+    pub fn sync_ssh_with(&self, host_alias: &str, local_version: Option<&str>) -> Result<SyncReport> {
+        use crate::embedded_ssh::{EmbeddedSshTransport, SETUP_TIMEOUT};
+        use crate::peer_store;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if !valid_alias(host_alias) {
+            return Err(Error::Other("sync needs a paired machine (wooloo-peer-<id>)".into()));
+        }
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|x| Error::Other(format!("sync: no async runtime for the embedded ssh bridge: {x}")))?;
+        let creds = peer_store::peer_credentials(host_alias)?;
+        let transport = EmbeddedSshTransport::new(creds, None)?;
+        let stream = rt
+            .block_on(tokio::time::timeout(SETUP_TIMEOUT, transport.open(SYNC_REQUEST.to_string())))
+            .map_err(|_| Error::Other(format!("sync: ssh to {host_alias} timed out")))??;
+        let (read_half, write_half) = tokio::io::split(stream);
+
+        struct BlockingRead { inner: tokio::io::ReadHalf<crate::transport::BoxStream>, rt: tokio::runtime::Handle }
+        impl std::io::Read for BlockingRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.rt.block_on(self.inner.read(buf))
+            }
+        }
+        struct BlockingWrite { inner: tokio::io::WriteHalf<crate::transport::BoxStream>, rt: tokio::runtime::Handle }
+        impl std::io::Write for BlockingWrite {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.rt.block_on(self.inner.write(buf))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.rt.block_on(self.inner.flush())
+            }
+        }
+
+        let mut reader = BufReader::new(BlockingRead { inner: read_half, rt: rt.clone() });
+        let mut writer = BlockingWrite { inner: write_half, rt };
+        self.sync_over_with(&mut reader, &mut writer, local_version)
     }
 }
 
