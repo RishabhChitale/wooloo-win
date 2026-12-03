@@ -308,6 +308,11 @@ right now.
   pass): the existing reorder feature uses HTML5 drag-and-drop, which
   touch doesn't support at all. Pre-existing, untested, unrelated to the
   phone-sync work beyond being noticed while auditing touch interactions.
+- **`~/.wooloo-drops` has no observed cleanup** (found 2026-12-02,
+  multimodal/attachment research, §10): `wooloo.drop` saves files there
+  with no seen mechanism removing them over time. Speculative, not a known
+  problem yet — not worth building around now, but watch if it becomes a
+  real storage issue in practice.
 
 ## 9. Sequencing
 
@@ -427,20 +432,19 @@ then a text message naming the path, with the agent CLI (Claude Code,
 Codex, …) opening it itself — multimodal-in-practice depends on the agent,
 not on anything Herdr guarantees.
 
-**Revises the "save as file" decision above: no new SFTP/SCP transport
-needed.** `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
+**Decided (2026-12-02): no new SFTP/SCP transport needed; use `wooloo.drop`
+as-is.** `resources/herdr_compat.py` (the wooloo-win shim over `hc`)
 already has `wooloo.drop` (~lines 110–136): saves an uploaded file (≤25 MB)
 under `~/.wooloo-drops` and returns the path — the exact same pattern as
-`terminal.put`, already built, already reachable from wooloo-win's
-existing protocol path. The shim doesn't currently expose `terminal.put`
-itself (it only forwards `ping`, `session.snapshot`, `pane.get/read`,
-`pane.send_input/text/keys`, `agent.prompt/wait`,
-`workspace.create/rename/close`, `workspace/tab/pane/agent.list`, raising
-`unknown_method` for anything else) — exposing it, or continuing to use
-`wooloo.drop`, are both simpler than the SFTP-over-EmbeddedSshTransport
-path floated above. **Open for the commander/user: which of the two
-(`wooloo.drop` vs. exposing `terminal.put`) to use, and whether the
-SFTP-over-SSH idea should be dropped entirely now that this is found.**
+`hc`'s own `terminal.put`, already built, already reachable from
+wooloo-win's existing protocol path. Chosen over exposing `terminal.put`
+instead: tying file lifetime to the terminal is a nice-in-theory benefit,
+but nothing says it's actually needed — not worth building a new shim
+exposure for a speculative gain. The SFTP-over-EmbeddedSshTransport idea
+floated earlier is dropped entirely; it was the right call before this was
+found, not needed now.
+
+(`~/.wooloo-drops` cleanup is tracked in §8.)
 
 **"Send as image context to the agent" half: answered, not a Herdr
 feature.** No true multimodal primitive exists in either protocol. The
