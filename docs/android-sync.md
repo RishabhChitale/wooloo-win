@@ -770,3 +770,18 @@ Findings, in order:
   on-device: two successive real swipes on a Claude Code CLI pane pulled up
   two distinct, genuinely older points in that conversation's transcript,
   not a frozen or repeated view.
+
+  **2026-12-07: `cap == 0` was the wrong test — the Mac mirror's scroll
+  never worked at all, even though it's the same shared `herdr_client.py`
+  (this file is also what `peer-dispatch.ps1` runs for the Mac's
+  `wooloo-peer client herdr-app` SSH session, not just the phone's). Root
+  cause: `vt_mini.py`'s `history` only *stops growing* once the alternate
+  screen activates — it isn't cleared, so any pane that printed so much as
+  a shell prompt or the launch command before `claude` started has
+  `cap > 0`. That silently took the *other* branch (`o.scroll_off`), which
+  pages through `history + grid`, i.e. stale pre-launch primary-screen text
+  concatenated with the live alt-screen grid — not the TUI's own
+  scrollback, which doesn't exist in that buffer at all. Fixed by checking
+  `o.scr.alt is not None` instead of `cap == 0`: that's the real signal
+  for "this pane is a full-screen TUI app with its own scroll position,"
+  regardless of whatever history happened to accumulate before it launched.
