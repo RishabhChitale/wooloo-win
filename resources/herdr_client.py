@@ -445,12 +445,15 @@ def handle_input(r):
         if o is not None:
             with o.lock:
                 cap = len(o.scr.history)
-            if cap == 0 and o.pty is not None and o.ready and o.pty.alive():
-                # No real scrollback to page through client-side (typical of a full-screen TUI app
-                # on the alternate screen, which keeps its own scroll position rather than using the
-                # terminal's history buffer) -- forward a real wheel event into the pty instead, the
-                # same input a human scrolling this terminal directly would send, and let the app
-                # redraw itself further back on its own.
+                alt = o.scr.alt is not None
+            if alt and o.pty is not None and o.ready and o.pty.alive():
+                # On the alternate screen (a full-screen TUI app): `history` only ever holds leftover
+                # primary-screen lines from before the app took over, not the app's own scrollback, so
+                # cap==0 was the wrong test -- a pane that printed anything before launching claude (a
+                # shell prompt, the launch command) has cap>0 and would wrongly page through that stale
+                # text instead. Forward a real wheel event into the pty instead, the same input a human
+                # scrolling this terminal directly would send, and let the app redraw itself further back
+                # on its own.
                 btn = 64 if direction == 4 else 65
                 clicks = max(1, lines // 3)
                 seq = ("\x1b[<%d;%d;%dM" % (btn, max(1, col), max(1, row))).encode() * clicks
